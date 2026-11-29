@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
@@ -15,6 +16,7 @@ import (
 	"github.com/gabrieleangeletti/vo2"
 	"github.com/gabrieleangeletti/vo2/activity"
 	"github.com/gabrieleangeletti/vo2/internal/generated/models"
+	"github.com/gabrieleangeletti/vo2/provider"
 )
 
 // Reader defines the interface for read-only database operations.
@@ -30,7 +32,6 @@ type Reader interface {
 	ListActivitiesEnduranceByTag(ctx context.Context, providerID int, athleteID uuid.UUID, tag string) ([]*activity.EnduranceActivity, error)
 	GetActivityTags(ctx context.Context, activityID uuid.UUID) ([]*activity.ActivityTag, error)
 	GetAthlete(ctx context.Context, athleteID uuid.UUID) (*vo2.Athlete, error)
-	GetUserAthletes(ctx context.Context, userID uuid.UUID) ([]*vo2.Athlete, error)
 	GetAthleteCurrentMeasurements(ctx context.Context, athleteID uuid.UUID) (*vo2.AthleteCurrentMeasurements, error)
 	GetAthleteVolume(ctx context.Context, params vo2.GetAthleteVolumeParams) (map[stride.Sport][]*vo2.AthleteVolumeData, error)
 	GetAthleteYTDVolume(ctx context.Context, params vo2.GetAthleteYTDVolumeParams) (*vo2.AthleteTotalRunningVolume, error)
@@ -101,22 +102,6 @@ func (s *store) GetAthlete(ctx context.Context, athleteID uuid.UUID) (*vo2.Athle
 	}
 
 	return newAthlete(res), nil
-}
-
-// GetUserAthletes retrieves the athletes associated with a user.
-func (s *store) GetUserAthletes(ctx context.Context, userID uuid.UUID) ([]*vo2.Athlete, error) {
-	res, err := s.q.GetUserAthletes(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	athletes := make([]*vo2.Athlete, len(res))
-
-	for i, r := range res {
-		athletes[i] = newAthlete(r)
-	}
-
-	return athletes, nil
 }
 
 // GetAthleteCurrentMeasurements retrieves the current measurements for an athlete.
@@ -195,38 +180,17 @@ func (s *store) UploadActivityGPX(ctx context.Context, act *activity.EnduranceAc
 // StoreActivityEndurance is a higher-level function that does the e2e storing of an endurance activity.
 //
 // * Converts the raw provider activity into the standardized format.
-// * Generates and uploads the activity's GPX file.
-// * Calculates the activity's HR metrics.
-// * Upserts the activity.
-func (s *store) StoreActivityEndurance(ctx context.Context, provider stride.Provider, activityRaw *activity.ProviderActivityRawData, rawAct stride.ActivityConvertible, ts stride.ActivityTimeseriesConvertible) (*activity.EnduranceActivity, error) {
-	act, err := activityRaw.ToEnduranceActivity(provider)
+// * Matches the activity against existing canonical activities of the same athlete.
+// * Generates and uploads the activity's GPX file when the source becomes the primary one.
+// * Calculates the activity's HR metrics when the source becomes the primary one.
+// * Upserts the canonical activity and links the provider source to it.
+func (s *store) StoreActivityEndurance(ctx context.Context, providerSlug stride.Provider, activityRaw *activity.ProviderActivityRawData, rawAct stride.ActivityConvertible, ts stride.ActivityTimeseriesConvertible) (*activity.EnduranceActivity, error) {
+	act, err := activityRaw.ToEnduranceActivity(providerSlug)
 	if err != nil {
 		if !(errors.Is(err, stride.ErrActivityIsNotEndurance) || errors.Is(err, stride.ErrUnsupportedSportType)) {
 			return nil, err
 		}
 		return nil, nil
-	}
-
-	// We check if the activity already exists in the database.
-	// If it does, we reuse the existing ID to ensure the GPX file URI matches the DB ID.
-	// If not, we generate a new UUID v7.
-	existingID, err := s.q.GetActivityEnduranceID(ctx, models.GetActivityEnduranceIDParams{
-		ProviderID:            int32(activityRaw.ProviderID),
-		AthleteID:             activityRaw.AthleteID,
-		ProviderRawActivityID: activityRaw.ID,
-	})
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-
-		newID, err := uuid.NewV7()
-		if err != nil {
-			return nil, err
-		}
-		act.ID = newID
-	} else {
-		act.ID = existingID
 	}
 
 	strideActivity, err := rawAct.ToActivity()
@@ -239,36 +203,63 @@ func (s *store) StoreActivityEndurance(ctx context.Context, provider stride.Prov
 		return nil, err
 	}
 
-	if len(timeseries.Data) > 0 {
-		gpxFileURI, err := s.UploadActivityGPX(ctx, act, strideActivity, timeseries)
-		if err != nil {
-			return nil, err
-		}
-		act.GpxFileURI = gpxFileURI
+	if act.SummaryRoute == "" {
+		act.SummaryRoute = activity.SummaryRouteFromTimeseries(timeseries)
+	}
 
-		hrMetrics, err := timeseries.HRMetrics()
-		if err != nil {
-			return nil, err
-		}
-		act.AvgHR = hrMetrics.AvgHR
-		act.MaxHR = hrMetrics.MaxHR
+	prov, err := provider.GetByID(s.db, activityRaw.ProviderID)
+	if err != nil {
+		return nil, err
+	}
 
-		measurements, err := s.GetAthleteCurrentMeasurements(ctx, act.AthleteID)
-		if err == nil {
-			baseline := stride.AthleteBaseline{
-				MaxHR:     int(measurements.MaxHrValue),
-				RestingHR: int(measurements.RestingHrValue),
-				AeTHR:     int(measurements.Lt1Value),
-				AnTHR:     int(measurements.Lt2Value),
-			}
+	isPrimary := true
 
-			timeInZones, err := stride.ComputeTimeInZones(timeseries, baseline)
-			if err == nil {
-				data, err := json.Marshal(timeInZones)
-				if err == nil {
-					act.HrZoneDistribution = data
+	// We reuse the existing canonical ID, if the source was already normalized, to ensure the GPX file URI matches the DB ID.
+	if activityRaw.ActivityEnduranceID.Valid {
+		act.ID = activityRaw.ActivityEnduranceID.UUID
+		isPrimary = activityRaw.IsPrimary
+
+		if !isPrimary {
+			currentPrimary, err := s.q.GetActivityEndurancePrimarySource(ctx, act.ID)
+			if err != nil {
+				if !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
 				}
+
+				isPrimary = true
+			} else {
+				isPrimary = prov.Priority > int(currentPrimary.Priority)
 			}
+		}
+	} else {
+		candidates, err := s.q.FindActivityEnduranceCandidates(ctx, models.FindActivityEnduranceCandidatesParams{
+			AthleteID:          act.AthleteID,
+			Sports:             sportStrings(activity.SportFamily(act.Sport)),
+			StartTime:          act.StartTime,
+			MaxTimeDiffSeconds: int32(activity.MaxMatchStartDiff / time.Second),
+			SummaryRoute:       act.SummaryRoute,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		match := activity.SelectMatchCandidate(act, newMatchCandidates(candidates))
+		if match != nil {
+			act.ID = match.ID
+			isPrimary = prov.Priority > int(match.PrimaryPriority)
+		} else {
+			act.ID, err = uuid.NewV7()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if isPrimary {
+		act.ProviderID = prov.ID
+
+		if err := s.enrichActivityEndurance(ctx, act, strideActivity, timeseries); err != nil {
+			return nil, err
 		}
 	}
 
@@ -276,12 +267,126 @@ func (s *store) StoreActivityEndurance(ctx context.Context, provider stride.Prov
 	act.ApplyTreadmillOverrides(tags)
 	act.Tags = tags
 
-	act, err = s.UpsertActivityEndurance(ctx, act)
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	qtx := models.New(tx)
+
+	var result *activity.EnduranceActivity
+
+	if isPrimary {
+		if !activityRaw.IsPrimary {
+			if err := qtx.ClearPrimaryProviderActivity(ctx, act.ID); err != nil {
+				return nil, err
+			}
+		}
+
+		res, err := qtx.UpsertActivityEndurance(ctx, act.ToUpsertParams())
+		if err != nil {
+			return nil, err
+		}
+
+		result = activity.NewEnduranceActivity(res)
+	}
+
+	err = qtx.SetProviderActivitySource(ctx, models.SetProviderActivitySourceParams{
+		ActivityEnduranceID: act.ID,
+		IsPrimary:           isPrimary,
+		ID:                  activityRaw.ID,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	return act, nil
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	if result == nil {
+		result, err = s.GetActivityEndurance(ctx, act.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	result.Tags = tags
+
+	return result, nil
+}
+
+func (s *store) enrichActivityEndurance(ctx context.Context, act *activity.EnduranceActivity, strideActivity *stride.Activity, timeseries *stride.ActivityTimeseries) error {
+	if len(timeseries.Data) == 0 {
+		return nil
+	}
+
+	gpxFileURI, err := s.UploadActivityGPX(ctx, act, strideActivity, timeseries)
+	if err != nil {
+		return err
+	}
+	act.GpxFileURI = gpxFileURI
+
+	hrMetrics, err := timeseries.HRMetrics()
+	if err != nil {
+		return err
+	}
+	act.AvgHR = hrMetrics.AvgHR
+	act.MaxHR = hrMetrics.MaxHR
+
+	measurements, err := s.GetAthleteCurrentMeasurements(ctx, act.AthleteID)
+	if err != nil {
+		return nil
+	}
+
+	baseline := stride.AthleteBaseline{
+		MaxHR:     int(measurements.MaxHrValue),
+		RestingHR: int(measurements.RestingHrValue),
+		AeTHR:     int(measurements.Lt1Value),
+		AnTHR:     int(measurements.Lt2Value),
+	}
+
+	timeInZones, err := stride.ComputeTimeInZones(timeseries, baseline)
+	if err != nil {
+		return nil
+	}
+
+	data, err := json.Marshal(timeInZones)
+	if err != nil {
+		return nil
+	}
+
+	act.HrZoneDistribution = data
+
+	return nil
+}
+
+func sportStrings(sports []stride.Sport) []string {
+	result := make([]string, len(sports))
+	for i, sport := range sports {
+		result[i] = string(sport)
+	}
+
+	return result
+}
+
+func newMatchCandidates(rows []models.FindActivityEnduranceCandidatesRow) []*activity.MatchCandidate {
+	candidates := make([]*activity.MatchCandidate, len(rows))
+	for i, row := range rows {
+		candidates[i] = &activity.MatchCandidate{
+			ID:                  row.ID,
+			Sport:               stride.Sport(row.Sport),
+			ElapsedTime:         int(row.ElapsedTime),
+			Distance:            int(row.Distance),
+			IsManual:            row.IsManual,
+			TimeDiffSeconds:     int(row.TimeDiffSeconds),
+			RouteDistanceMeters: row.RouteDistanceMeters,
+			PrimaryPriority:     row.PrimaryPriority,
+		}
+	}
+
+	return candidates
 }
 
 func (s *store) GetProviderActivityRaw(ctx context.Context, id uuid.UUID) (*activity.ProviderActivityRawData, error) {

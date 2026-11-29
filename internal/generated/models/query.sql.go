@@ -16,9 +16,112 @@ import (
 	"github.com/sqlc-dev/pqtype"
 )
 
+const clearPrimaryProviderActivity = `-- name: ClearPrimaryProviderActivity :exec
+UPDATE vo2.provider_activity_raw_data
+SET is_primary = FALSE
+WHERE activity_endurance_id = $1::uuid AND is_primary
+`
+
+func (q *Queries) ClearPrimaryProviderActivity(ctx context.Context, activityEnduranceID uuid.UUID) error {
+	_, err := q.db.ExecContext(ctx, clearPrimaryProviderActivity, activityEnduranceID)
+	return err
+}
+
+const findActivityEnduranceCandidates = `-- name: FindActivityEnduranceCandidates :many
+SELECT
+	a.id,
+	a.sport,
+	a.start_time,
+	a.elapsed_time,
+	a.distance,
+	a.is_manual,
+	ABS(EXTRACT(EPOCH FROM (a.start_time - $1::timestamptz)))::int AS time_diff_seconds,
+	CAST(
+		CASE
+			WHEN a.summary_route IS NOT NULL AND $2::text <> ''
+			THEN postgis.ST_HausdorffDistance(a.summary_route, postgis.ST_GeomFromText($2::text, 4326))
+			ELSE -1
+		END
+	AS double precision) AS route_distance_meters,
+	COALESCE((
+		SELECT p.priority
+		FROM vo2.provider_activity_raw_data pr
+		JOIN vo2.providers p ON p.id = pr.provider_id
+		WHERE pr.activity_endurance_id = a.id AND pr.is_primary
+	), 0)::int AS primary_priority
+FROM vo2.activities_endurance a
+WHERE
+	a.athlete_id = $3 AND
+	a.sport = ANY($4::text[]) AND
+	a.deleted_at IS NULL AND
+	a.start_time BETWEEN
+		$1::timestamptz - make_interval(secs => $5::int) AND
+		$1::timestamptz + make_interval(secs => $5::int)
+ORDER BY time_diff_seconds
+`
+
+type FindActivityEnduranceCandidatesParams struct {
+	StartTime          time.Time
+	SummaryRoute       string
+	AthleteID          uuid.UUID
+	Sports             []string
+	MaxTimeDiffSeconds int32
+}
+
+type FindActivityEnduranceCandidatesRow struct {
+	ID                  uuid.UUID
+	Sport               string
+	StartTime           time.Time
+	ElapsedTime         int32
+	Distance            int32
+	IsManual            bool
+	TimeDiffSeconds     int32
+	RouteDistanceMeters float64
+	PrimaryPriority     int32
+}
+
+func (q *Queries) FindActivityEnduranceCandidates(ctx context.Context, arg FindActivityEnduranceCandidatesParams) ([]FindActivityEnduranceCandidatesRow, error) {
+	rows, err := q.db.QueryContext(ctx, findActivityEnduranceCandidates,
+		arg.StartTime,
+		arg.SummaryRoute,
+		arg.AthleteID,
+		pq.Array(arg.Sports),
+		arg.MaxTimeDiffSeconds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FindActivityEnduranceCandidatesRow
+	for rows.Next() {
+		var i FindActivityEnduranceCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Sport,
+			&i.StartTime,
+			&i.ElapsedTime,
+			&i.Distance,
+			&i.IsManual,
+			&i.TimeDiffSeconds,
+			&i.RouteDistanceMeters,
+			&i.PrimaryPriority,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getActivityEndurance = `-- name: GetActivityEndurance :one
 SELECT
-	a.id, a.provider_id, a.athlete_id, a.provider_raw_activity_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution
+	a.id, a.athlete_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution, a.route_id, a.primary_provider_id, a.is_manual
 FROM vo2.activities_endurance a
 WHERE
     a.id = $1
@@ -29,9 +132,7 @@ func (q *Queries) GetActivityEndurance(ctx context.Context, id uuid.UUID) (Vo2Ac
 	var i Vo2ActivitiesEndurance
 	err := row.Scan(
 		&i.ID,
-		&i.ProviderID,
 		&i.AthleteID,
-		&i.ProviderRawActivityID,
 		&i.Name,
 		&i.Description,
 		&i.Sport,
@@ -55,28 +156,32 @@ func (q *Queries) GetActivityEndurance(ctx context.Context, id uuid.UUID) (Vo2Ac
 		&i.UpdatedAt,
 		&i.DeletedAt,
 		&i.HrZoneDistribution,
+		&i.RouteID,
+		&i.PrimaryProviderID,
+		&i.IsManual,
 	)
 	return i, err
 }
 
-const getActivityEnduranceID = `-- name: GetActivityEnduranceID :one
-SELECT id FROM vo2.activities_endurance
-WHERE provider_id = $1
-  AND athlete_id = $2
-  AND provider_raw_activity_id = $3
+const getActivityEndurancePrimarySource = `-- name: GetActivityEndurancePrimarySource :one
+SELECT
+	r.provider_id,
+	p.priority
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = $1::uuid AND r.is_primary
 `
 
-type GetActivityEnduranceIDParams struct {
-	ProviderID            int32
-	AthleteID             uuid.UUID
-	ProviderRawActivityID uuid.UUID
+type GetActivityEndurancePrimarySourceRow struct {
+	ProviderID int32
+	Priority   int32
 }
 
-func (q *Queries) GetActivityEnduranceID(ctx context.Context, arg GetActivityEnduranceIDParams) (uuid.UUID, error) {
-	row := q.db.QueryRowContext(ctx, getActivityEnduranceID, arg.ProviderID, arg.AthleteID, arg.ProviderRawActivityID)
-	var id uuid.UUID
-	err := row.Scan(&id)
-	return id, err
+func (q *Queries) GetActivityEndurancePrimarySource(ctx context.Context, activityEnduranceID uuid.UUID) (GetActivityEndurancePrimarySourceRow, error) {
+	row := q.db.QueryRowContext(ctx, getActivityEndurancePrimarySource, activityEnduranceID)
+	var i GetActivityEndurancePrimarySourceRow
+	err := row.Scan(&i.ProviderID, &i.Priority)
+	return i, err
 }
 
 const getActivityTags = `-- name: GetActivityTags :many
@@ -121,7 +226,7 @@ func (q *Queries) GetActivityTags(ctx context.Context, activityID uuid.UUID) ([]
 
 const getAthleteByID = `-- name: GetAthleteByID :one
 SELECT
-    id, user_id, age, height_cm, country, gender, first_name, last_name, display_name, email, created_at, updated_at, deleted_at
+    id, age, height_cm, country, gender, first_name, last_name, display_name, email, created_at, updated_at, deleted_at
 FROM
     vo2.athletes
 WHERE
@@ -133,7 +238,6 @@ func (q *Queries) GetAthleteByID(ctx context.Context, id uuid.UUID) (Vo2Athlete,
 	var i Vo2Athlete
 	err := row.Scan(
 		&i.ID,
-		&i.UserID,
 		&i.Age,
 		&i.HeightCm,
 		&i.Country,
@@ -204,10 +308,19 @@ SELECT
     COALESCE(SUM(a.elev_gain), 0)::int AS total_elevation_gain_meters,
     COUNT(*)::int AS activity_count
 FROM vo2.activities_endurance a
-JOIN vo2.providers p ON a.provider_id = p.id
 WHERE
     a.athlete_id = $1
-    AND p.slug = $2
+    AND (
+        $2::text = '' OR
+        EXISTS (
+            SELECT 1
+            FROM vo2.provider_activity_raw_data r
+            JOIN vo2.providers p ON p.id = r.provider_id
+            WHERE
+                r.activity_endurance_id = a.id AND
+                p.slug = $2
+        )
+    )
     AND a.start_time >= date_trunc('year', NOW())
     AND lower(a.sport) IN ('running', 'trail-running')
 `
@@ -278,12 +391,21 @@ period_data AS (
         (array_agg(a.elev_gain ORDER BY a.elapsed_time DESC))[1]::int AS longest_elevation_gain_meters
 
     FROM vo2.activities_endurance a
-    JOIN vo2.providers p ON a.provider_id = p.id
     JOIN selected_sports ss ON lower(a.sport) = ss.sport
     WHERE
         a.athlete_id = $4
-        AND p.slug = $5
         AND a.start_time >= $3::timestamptz
+        AND (
+            $5::text = '' OR
+            EXISTS (
+                SELECT 1
+                FROM vo2.provider_activity_raw_data r
+                JOIN vo2.providers p ON p.id = r.provider_id
+                WHERE
+                    r.activity_endurance_id = a.id AND
+                    p.slug = $5
+            )
+        )
     GROUP BY period_ts, lower(a.sport)
 ),
 hr_zone_agg AS (
@@ -302,13 +424,22 @@ hr_zone_agg AS (
             z.zone,
             SUM(z.seconds::integer) AS total_seconds
         FROM vo2.activities_endurance a
-        JOIN vo2.providers p ON a.provider_id = p.id
         JOIN selected_sports ss ON lower(a.sport) = ss.sport
         CROSS JOIN LATERAL jsonb_each_text(a.hr_zone_distribution) AS z(zone, seconds)
         WHERE
             a.athlete_id = $4
-            AND p.slug = $5
             AND a.start_time >= $3::timestamptz
+            AND (
+                $5::text = '' OR
+                EXISTS (
+                    SELECT 1
+                    FROM vo2.provider_activity_raw_data r
+                    JOIN vo2.providers p ON p.id = r.provider_id
+                    WHERE
+                        r.activity_endurance_id = a.id AND
+                        p.slug = $5
+                )
+            )
             AND a.hr_zone_distribution IS NOT NULL
         GROUP BY 
             CASE
@@ -415,7 +546,7 @@ func (q *Queries) GetAthleteVolume(ctx context.Context, arg GetAthleteVolumePara
 
 const getProviderActivityRaw = `-- name: GetProviderActivityRaw :one
 SELECT
-    id, provider_id, athlete_id, provider_activity_id, start_time, elapsed_time, iana_timezone, utc_offset, data, detailed_activity_uri, created_at, updated_at, deleted_at
+    id, provider_id, athlete_id, provider_activity_id, start_time, elapsed_time, iana_timezone, utc_offset, data, detailed_activity_uri, created_at, updated_at, deleted_at, activity_endurance_id, is_primary
 FROM vo2.provider_activity_raw_data
 WHERE
     id = $1
@@ -438,59 +569,15 @@ func (q *Queries) GetProviderActivityRaw(ctx context.Context, id uuid.UUID) (Vo2
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.ActivityEnduranceID,
+		&i.IsPrimary,
 	)
 	return i, err
 }
 
-const getUserAthletes = `-- name: GetUserAthletes :many
-SELECT
-    id, user_id, age, height_cm, country, gender, first_name, last_name, display_name, email, created_at, updated_at, deleted_at
-FROM
-    vo2.athletes
-WHERE
-    user_id = $1
-`
-
-func (q *Queries) GetUserAthletes(ctx context.Context, userID uuid.UUID) ([]Vo2Athlete, error) {
-	rows, err := q.db.QueryContext(ctx, getUserAthletes, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Vo2Athlete
-	for rows.Next() {
-		var i Vo2Athlete
-		if err := rows.Scan(
-			&i.ID,
-			&i.UserID,
-			&i.Age,
-			&i.HeightCm,
-			&i.Country,
-			&i.Gender,
-			&i.FirstName,
-			&i.LastName,
-			&i.DisplayName,
-			&i.Email,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listActivitiesEnduranceById = `-- name: ListActivitiesEnduranceById :many
 SELECT
-	id, provider_id, athlete_id, provider_raw_activity_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, created_at, updated_at, deleted_at, hr_zone_distribution
+	id, athlete_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, created_at, updated_at, deleted_at, hr_zone_distribution, route_id, primary_provider_id, is_manual
 FROM vo2.activities_endurance
 WHERE
     id = ANY($1::uuid[])
@@ -507,9 +594,7 @@ func (q *Queries) ListActivitiesEnduranceById(ctx context.Context, ids []uuid.UU
 		var i Vo2ActivitiesEndurance
 		if err := rows.Scan(
 			&i.ID,
-			&i.ProviderID,
 			&i.AthleteID,
-			&i.ProviderRawActivityID,
 			&i.Name,
 			&i.Description,
 			&i.Sport,
@@ -533,6 +618,9 @@ func (q *Queries) ListActivitiesEnduranceById(ctx context.Context, ids []uuid.UU
 			&i.UpdatedAt,
 			&i.DeletedAt,
 			&i.HrZoneDistribution,
+			&i.RouteID,
+			&i.PrimaryProviderID,
+			&i.IsManual,
 		); err != nil {
 			return nil, err
 		}
@@ -549,26 +637,35 @@ func (q *Queries) ListActivitiesEnduranceById(ctx context.Context, ids []uuid.UU
 
 const listActivitiesEnduranceByTag = `-- name: ListActivitiesEnduranceByTag :many
 SELECT
-	a.id, a.provider_id, a.athlete_id, a.provider_raw_activity_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution
+	a.id, a.athlete_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution, a.route_id, a.primary_provider_id, a.is_manual
 FROM vo2.activities_endurance a
 JOIN vo2.activities_endurance_tags at ON at.activity_id = a.id
 JOIN vo2.activity_tags t ON at.tag_id = t.id
 WHERE
-	a.provider_id = $1 AND
-	a.athlete_id = $2 AND
-	lower(t.name) = lower($3)
+	a.athlete_id = $1 AND
+	lower(t.name) = lower($2) AND
+	(
+		$3::int = 0 OR
+		EXISTS (
+			SELECT 1
+			FROM vo2.provider_activity_raw_data r
+			WHERE
+				r.activity_endurance_id = a.id AND
+				r.provider_id = $3
+		)
+	)
 ORDER BY
     a.start_time DESC
 `
 
 type ListActivitiesEnduranceByTagParams struct {
-	ProviderID int32
 	AthleteID  uuid.UUID
 	Tag        string
+	ProviderID int32
 }
 
 func (q *Queries) ListActivitiesEnduranceByTag(ctx context.Context, arg ListActivitiesEnduranceByTagParams) ([]Vo2ActivitiesEndurance, error) {
-	rows, err := q.db.QueryContext(ctx, listActivitiesEnduranceByTag, arg.ProviderID, arg.AthleteID, arg.Tag)
+	rows, err := q.db.QueryContext(ctx, listActivitiesEnduranceByTag, arg.AthleteID, arg.Tag, arg.ProviderID)
 	if err != nil {
 		return nil, err
 	}
@@ -578,9 +675,7 @@ func (q *Queries) ListActivitiesEnduranceByTag(ctx context.Context, arg ListActi
 		var i Vo2ActivitiesEndurance
 		if err := rows.Scan(
 			&i.ID,
-			&i.ProviderID,
 			&i.AthleteID,
-			&i.ProviderRawActivityID,
 			&i.Name,
 			&i.Description,
 			&i.Sport,
@@ -604,6 +699,9 @@ func (q *Queries) ListActivitiesEnduranceByTag(ctx context.Context, arg ListActi
 			&i.UpdatedAt,
 			&i.DeletedAt,
 			&i.HrZoneDistribution,
+			&i.RouteID,
+			&i.PrimaryProviderID,
+			&i.IsManual,
 		); err != nil {
 			return nil, err
 		}
@@ -620,22 +718,31 @@ func (q *Queries) ListActivitiesEnduranceByTag(ctx context.Context, arg ListActi
 
 const listAthleteActivitiesEndurance = `-- name: ListAthleteActivitiesEndurance :many
 SELECT
-	id, provider_id, athlete_id, provider_raw_activity_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, created_at, updated_at, deleted_at, hr_zone_distribution
-FROM vo2.activities_endurance
+	a.id, a.athlete_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution, a.route_id, a.primary_provider_id, a.is_manual
+FROM vo2.activities_endurance a
 WHERE
-	provider_id = $1 AND
-	athlete_id = $2
+	a.athlete_id = $1 AND
+	(
+		$2::int = 0 OR
+		EXISTS (
+			SELECT 1
+			FROM vo2.provider_activity_raw_data r
+			WHERE
+				r.activity_endurance_id = a.id AND
+				r.provider_id = $2
+		)
+	)
 ORDER BY
-    start_time DESC
+    a.start_time DESC
 `
 
 type ListAthleteActivitiesEnduranceParams struct {
-	ProviderID int32
 	AthleteID  uuid.UUID
+	ProviderID int32
 }
 
 func (q *Queries) ListAthleteActivitiesEndurance(ctx context.Context, arg ListAthleteActivitiesEnduranceParams) ([]Vo2ActivitiesEndurance, error) {
-	rows, err := q.db.QueryContext(ctx, listAthleteActivitiesEndurance, arg.ProviderID, arg.AthleteID)
+	rows, err := q.db.QueryContext(ctx, listAthleteActivitiesEndurance, arg.AthleteID, arg.ProviderID)
 	if err != nil {
 		return nil, err
 	}
@@ -645,9 +752,7 @@ func (q *Queries) ListAthleteActivitiesEndurance(ctx context.Context, arg ListAt
 		var i Vo2ActivitiesEndurance
 		if err := rows.Scan(
 			&i.ID,
-			&i.ProviderID,
 			&i.AthleteID,
-			&i.ProviderRawActivityID,
 			&i.Name,
 			&i.Description,
 			&i.Sport,
@@ -671,6 +776,9 @@ func (q *Queries) ListAthleteActivitiesEndurance(ctx context.Context, arg ListAt
 			&i.UpdatedAt,
 			&i.DeletedAt,
 			&i.HrZoneDistribution,
+			&i.RouteID,
+			&i.PrimaryProviderID,
+			&i.IsManual,
 		); err != nil {
 			return nil, err
 		}
@@ -685,9 +793,27 @@ func (q *Queries) ListAthleteActivitiesEndurance(ctx context.Context, arg ListAt
 	return items, nil
 }
 
+const setProviderActivitySource = `-- name: SetProviderActivitySource :exec
+UPDATE vo2.provider_activity_raw_data
+SET activity_endurance_id = $1::uuid,
+	is_primary = $2
+WHERE id = $3
+`
+
+type SetProviderActivitySourceParams struct {
+	ActivityEnduranceID uuid.UUID
+	IsPrimary           bool
+	ID                  uuid.UUID
+}
+
+func (q *Queries) SetProviderActivitySource(ctx context.Context, arg SetProviderActivitySourceParams) error {
+	_, err := q.db.ExecContext(ctx, setProviderActivitySource, arg.ActivityEnduranceID, arg.IsPrimary, arg.ID)
+	return err
+}
+
 const upsertActivityEndurance = `-- name: UpsertActivityEndurance :one
 INSERT INTO vo2.activities_endurance
-	(id, provider_id, athlete_id, provider_raw_activity_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, hr_zone_distribution)
+	(id, primary_provider_id, athlete_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, hr_zone_distribution, is_manual)
 VALUES
 	(
 		$1,
@@ -709,71 +835,72 @@ VALUES
     	$17,
     	$18,
     	$19,
-    	$20,
-    	NULLIF($21, ''),
+    	NULLIF($20, ''),
+    	$21,
     	$22,
     	$23,
     	$24
 )
 ON CONFLICT
-	(provider_id, athlete_id, provider_raw_activity_id)
+	(id)
 DO UPDATE SET
-	name = $5,
-	description = $6,
-	sport = $7,
-	start_time = $8,
-	end_time = $9,
-	iana_timezone = $10,
-	utc_offset = $11,
-	elapsed_time = $12,
-	moving_time = $13,
-	distance = $14,
-	elev_gain = $15,
-	elev_loss = $16,
-	avg_speed = $17,
-	avg_hr = $18,
-	max_hr = $19,
-	summary_polyline = $20,
-	summary_route = NULLIF($21, ''),
-	gpx_file_uri = $22,
-	fit_file_uri = $23,
-	hr_zone_distribution = $24
-RETURNING id, provider_id, athlete_id, provider_raw_activity_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, created_at, updated_at, deleted_at, hr_zone_distribution
+	primary_provider_id = $2,
+	name = $4,
+	description = $5,
+	sport = $6,
+	start_time = $7,
+	end_time = $8,
+	iana_timezone = $9,
+	utc_offset = $10,
+	elapsed_time = $11,
+	moving_time = $12,
+	distance = $13,
+	elev_gain = $14,
+	elev_loss = $15,
+	avg_speed = $16,
+	avg_hr = $17,
+	max_hr = $18,
+	summary_polyline = $19,
+	summary_route = NULLIF($20, ''),
+	gpx_file_uri = $21,
+	fit_file_uri = $22,
+	hr_zone_distribution = $23,
+	is_manual = $24
+RETURNING id, athlete_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, created_at, updated_at, deleted_at, hr_zone_distribution, route_id, primary_provider_id, is_manual
 `
 
 type UpsertActivityEnduranceParams struct {
-	ID                    uuid.UUID
-	ProviderID            int32
-	AthleteID             uuid.UUID
-	ProviderRawActivityID uuid.UUID
-	Name                  string
-	Description           sql.NullString
-	Sport                 string
-	StartTime             time.Time
-	EndTime               time.Time
-	IanaTimezone          sql.NullString
-	UtcOffset             sql.NullInt32
-	ElapsedTime           int32
-	MovingTime            int32
-	Distance              int32
-	ElevGain              sql.NullInt32
-	ElevLoss              sql.NullInt32
-	AvgSpeed              float64
-	AvgHr                 sql.NullInt32
-	MaxHr                 sql.NullInt32
-	SummaryPolyline       sql.NullString
-	SummaryRoute          interface{}
-	GpxFileUri            sql.NullString
-	FitFileUri            sql.NullString
-	HrZoneDistribution    pqtype.NullRawMessage
+	ID                 uuid.UUID
+	PrimaryProviderID  int32
+	AthleteID          uuid.UUID
+	Name               string
+	Description        sql.NullString
+	Sport              string
+	StartTime          time.Time
+	EndTime            time.Time
+	IanaTimezone       sql.NullString
+	UtcOffset          sql.NullInt32
+	ElapsedTime        int32
+	MovingTime         int32
+	Distance           int32
+	ElevGain           sql.NullInt32
+	ElevLoss           sql.NullInt32
+	AvgSpeed           float64
+	AvgHr              sql.NullInt32
+	MaxHr              sql.NullInt32
+	SummaryPolyline    sql.NullString
+	SummaryRoute       interface{}
+	GpxFileUri         sql.NullString
+	FitFileUri         sql.NullString
+	HrZoneDistribution pqtype.NullRawMessage
+	IsManual           bool
 }
 
 func (q *Queries) UpsertActivityEndurance(ctx context.Context, arg UpsertActivityEnduranceParams) (Vo2ActivitiesEndurance, error) {
 	row := q.db.QueryRowContext(ctx, upsertActivityEndurance,
 		arg.ID,
-		arg.ProviderID,
+		arg.PrimaryProviderID,
 		arg.AthleteID,
-		arg.ProviderRawActivityID,
 		arg.Name,
 		arg.Description,
 		arg.Sport,
@@ -794,13 +921,12 @@ func (q *Queries) UpsertActivityEndurance(ctx context.Context, arg UpsertActivit
 		arg.GpxFileUri,
 		arg.FitFileUri,
 		arg.HrZoneDistribution,
+		arg.IsManual,
 	)
 	var i Vo2ActivitiesEndurance
 	err := row.Scan(
 		&i.ID,
-		&i.ProviderID,
 		&i.AthleteID,
-		&i.ProviderRawActivityID,
 		&i.Name,
 		&i.Description,
 		&i.Sport,
@@ -824,6 +950,9 @@ func (q *Queries) UpsertActivityEndurance(ctx context.Context, arg UpsertActivit
 		&i.UpdatedAt,
 		&i.DeletedAt,
 		&i.HrZoneDistribution,
+		&i.RouteID,
+		&i.PrimaryProviderID,
+		&i.IsManual,
 	)
 	return i, err
 }
@@ -880,7 +1009,7 @@ func (q *Queries) UpsertActivityThresholdAnalysis(ctx context.Context, arg Upser
 
 const upsertAthlete = `-- name: UpsertAthlete :one
 INSERT INTO vo2.athletes
-    (user_id, age, height_cm, country, gender, first_name, last_name, display_name, email)
+    (age, height_cm, country, gender, first_name, last_name, display_name, email)
 VALUES (
 	$1,
 	$2,
@@ -889,22 +1018,20 @@ VALUES (
 	$5,
 	$6,
 	$7,
-	$8,
-	$9)
-ON CONFLICT (user_id) DO UPDATE SET
-	age = $2,
-	height_cm = $3,
-	country = $4,
-	gender = $5,
-	first_name = $6,
-	last_name = $7,
-	display_name = $8,
-	email = $9
-RETURNING id, user_id, age, height_cm, country, gender, first_name, last_name, display_name, email, created_at, updated_at, deleted_at
+	$8)
+ON CONFLICT (email) DO UPDATE SET
+	age = $1,
+	height_cm = $2,
+	country = $3,
+	gender = $4,
+	first_name = $5,
+	last_name = $6,
+	display_name = $7,
+	email = $8
+RETURNING id, age, height_cm, country, gender, first_name, last_name, display_name, email, created_at, updated_at, deleted_at
 `
 
 type UpsertAthleteParams struct {
-	UserID      uuid.UUID
 	Age         int16
 	HeightCm    int16
 	Country     string
@@ -917,7 +1044,6 @@ type UpsertAthleteParams struct {
 
 func (q *Queries) UpsertAthlete(ctx context.Context, arg UpsertAthleteParams) (Vo2Athlete, error) {
 	row := q.db.QueryRowContext(ctx, upsertAthlete,
-		arg.UserID,
 		arg.Age,
 		arg.HeightCm,
 		arg.Country,
@@ -930,7 +1056,6 @@ func (q *Queries) UpsertAthlete(ctx context.Context, arg UpsertAthleteParams) (V
 	var i Vo2Athlete
 	err := row.Scan(
 		&i.ID,
-		&i.UserID,
 		&i.Age,
 		&i.HeightCm,
 		&i.Country,

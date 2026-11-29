@@ -313,15 +313,8 @@ func stravaAuthHandler(db *sqlx.DB, dbStore store.Store) func(http.ResponseWrite
 		}
 		defer tx.Rollback()
 
-		user, err := CreateUser(tx, prov.ID, strconv.Itoa(tokenResponse.Athlete.ID))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
 		// TODO: hardcoded for now.
 		athlete, err := dbStore.UpsertAthlete(ctx, &vo2.Athlete{
-			UserID:      user.ID,
 			Age:         33,
 			HeightCm:    180,
 			Country:     "it",
@@ -336,9 +329,15 @@ func stravaAuthHandler(db *sqlx.DB, dbStore store.Store) func(http.ResponseWrite
 			return
 		}
 
+		_, err = UpsertAthleteProviderAccount(ctx, tx, athlete.ID, prov.ID, strconv.Itoa(tokenResponse.Athlete.ID))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
 		credentials := ProviderOAuth2Credentials{
 			ProviderID:   prov.ID,
-			UserID:       user.ID,
+			AthleteID:    athlete.ID,
 			AccessToken:  tokenResponse.AccessToken,
 			RefreshToken: tokenResponse.RefreshToken,
 			ExpiresAt:    time.Unix(int64(tokenResponse.ExpiresAt), 0),
@@ -434,10 +433,10 @@ func stravaWebhookHandler(db *sqlx.DB, dbStore store.Store) func(http.ResponseWr
 			return
 		}
 
-		user, err := GetUser(db, prov.ID, strconv.Itoa(event.OwnerID))
+		account, err := GetAthleteProviderAccount(ctx, db, prov.ID, strconv.Itoa(event.OwnerID))
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				slog.Error(fmt.Sprintf("%s: (provider: %d, userExternalID: %d)", ErrUserNotFound, prov.ID, event.OwnerID))
+			if errors.Is(err, ErrAthleteProviderAccountNotFound) {
+				slog.Error(fmt.Sprintf("%s: (provider: %d, externalID: %d)", ErrAthleteProviderAccountNotFound, prov.ID, event.OwnerID))
 				http.Error(w, ErrGeneric.Error(), http.StatusBadRequest)
 				return
 			}
@@ -447,15 +446,12 @@ func stravaWebhookHandler(db *sqlx.DB, dbStore store.Store) func(http.ResponseWr
 			return
 		}
 
-		athletes, err := dbStore.GetUserAthletes(ctx, user.ID)
+		athlete, err := dbStore.GetAthlete(ctx, account.AthleteID)
 		if err != nil {
 			slog.Error(err.Error())
 			http.Error(w, ErrGeneric.Error(), http.StatusInternalServerError)
 			return
 		}
-
-		// TODO: for now, we assume that one user has only one athlete.
-		athlete := athletes[0]
 
 		driver := NewStravaDriver()
 

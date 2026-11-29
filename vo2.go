@@ -27,7 +27,6 @@ const (
 
 type Athlete struct {
 	ID          uuid.UUID `json:"id"`
-	UserID      uuid.UUID `json:"userID"`
 	Age         int16     `json:"age"`
 	HeightCm    int16     `json:"heightCm"`
 	Country     string    `json:"country"`
@@ -40,7 +39,6 @@ type Athlete struct {
 
 func (a *Athlete) ToUpsertParams() models.UpsertAthleteParams {
 	return models.UpsertAthleteParams{
-		UserID:      a.UserID,
 		Age:         a.Age,
 		HeightCm:    a.HeightCm,
 		Country:     a.Country,

@@ -17,6 +17,7 @@ import (
 	"github.com/sqlc-dev/pqtype"
 
 	"github.com/gabrieleangeletti/stride"
+	"github.com/gabrieleangeletti/stride/garmin"
 	"github.com/gabrieleangeletti/stride/strava"
 	"github.com/gabrieleangeletti/vo2/database"
 	"github.com/gabrieleangeletti/vo2/internal/generated/models"
@@ -38,6 +39,8 @@ type ProviderActivityRawData struct {
 	UTCOffset           sql.NullInt32   `json:"utcOffset" db:"utc_offset"`
 	Data                json.RawMessage `json:"data" db:"data"`
 	DetailedActivityURI sql.NullString  `json:"detailedActivityUri" db:"detailed_activity_uri"`
+	ActivityEnduranceID uuid.NullUUID   `json:"activityEnduranceId" db:"activity_endurance_id"`
+	IsPrimary           bool            `json:"isPrimary" db:"is_primary"`
 	CreatedAt           time.Time       `json:"createdAt" db:"created_at"`
 	UpdatedAt           sql.NullTime    `json:"updatedAt" db:"updated_at"`
 	DeletedAt           sql.NullTime    `json:"deletedAt" db:"deleted_at"`
@@ -78,21 +81,21 @@ func (a *ProviderActivityRawData) ToEnduranceActivity(prov stride.Provider) (*En
 		}
 
 		enduranceActivity := &EnduranceActivity{
-			ProviderID:            a.ProviderID,
-			AthleteID:             a.AthleteID,
-			ProviderRawActivityID: a.ID,
-			Name:                  act.Name,
-			Description:           act.Description,
-			Sport:                 sport,
-			StartTime:             a.StartTime,
-			EndTime:               a.StartTime.Add(time.Duration(a.ElapsedTime) * time.Second),
-			IanaTimezone:          a.IanaTimezone.String,
-			UTCOffset:             utcOffset,
-			ElapsedTime:           act.ElapsedTime,
-			MovingTime:            act.MovingTime,
-			Distance:              int(act.Distance),
-			AvgSpeed:              act.AverageSpeed,
-			ElevGain:              elevGain,
+			ProviderID:   a.ProviderID,
+			AthleteID:    a.AthleteID,
+			Name:         act.Name,
+			Description:  act.Description,
+			Sport:        sport,
+			StartTime:    a.StartTime,
+			EndTime:      a.StartTime.Add(time.Duration(a.ElapsedTime) * time.Second),
+			IanaTimezone: a.IanaTimezone.String,
+			UTCOffset:    utcOffset,
+			ElapsedTime:  act.ElapsedTime,
+			MovingTime:   act.MovingTime,
+			Distance:     int(act.Distance),
+			AvgSpeed:     act.AverageSpeed,
+			ElevGain:     elevGain,
+			IsManual:     act.Manual,
 		}
 
 		summaryPolyline := act.SummaryPolyline()
@@ -108,6 +111,70 @@ func (a *ProviderActivityRawData) ToEnduranceActivity(prov stride.Provider) (*En
 		}
 
 		return enduranceActivity, nil
+	case "garmin":
+		var act garmin.ActivityDetail
+		err := json.Unmarshal(a.Data, &act)
+		if err != nil {
+			return nil, err
+		}
+
+		isEndurance, err := act.IsEnduranceActivity()
+		if err != nil {
+			return nil, err
+		}
+
+		if !isEndurance {
+			return nil, stride.ErrActivityIsNotEndurance
+		}
+
+		sport, err := act.Sport()
+		if err != nil {
+			return nil, err
+		}
+
+		summary := act.Summary
+
+		var utcOffset *int32
+		if a.UTCOffset.Valid {
+			utcOffset = &a.UTCOffset.Int32
+		} else if local, gmt := summary.StartTimeLocal.Time(), summary.StartTimeGMT.Time(); !local.IsZero() && !gmt.IsZero() {
+			offset := int32(local.Sub(gmt).Seconds())
+			utcOffset = &offset
+		}
+
+		var elevGain *int32
+		if summary.ElevationGain > 0 {
+			gain := int32(summary.ElevationGain)
+			elevGain = &gain
+		}
+
+		var elevLoss *int32
+		if summary.ElevationLoss > 0 {
+			loss := int32(summary.ElevationLoss)
+			elevLoss = &loss
+		}
+
+		elapsedTime := int(summary.ElapsedDuration)
+
+		return &EnduranceActivity{
+			ProviderID:   a.ProviderID,
+			AthleteID:    a.AthleteID,
+			Name:         act.ActivityName,
+			Description:  act.Description,
+			Sport:        sport,
+			StartTime:    a.StartTime,
+			EndTime:      a.StartTime.Add(time.Duration(elapsedTime) * time.Second),
+			IanaTimezone: a.IanaTimezone.String,
+			UTCOffset:    utcOffset,
+			ElapsedTime:  elapsedTime,
+			MovingTime:   int(summary.MovingDuration),
+			Distance:     int(summary.Distance),
+			AvgSpeed:     summary.AverageSpeed,
+			ElevGain:     elevGain,
+			ElevLoss:     elevLoss,
+			AvgHR:        int16(summary.AverageHR),
+			MaxHR:        int16(summary.MaxHR),
+		}, nil
 	default:
 		return nil, fmt.Errorf("%w: %d", provider.ErrUnsupportedProvider, a.ProviderID)
 	}
@@ -150,6 +217,8 @@ func NewProviderActivityRawData(a models.Vo2ProviderActivityRawDatum) *ProviderA
 		UTCOffset:           a.UtcOffset,
 		Data:                a.Data,
 		DetailedActivityURI: a.DetailedActivityUri,
+		ActivityEnduranceID: a.ActivityEnduranceID,
+		IsPrimary:           a.IsPrimary,
 	}
 }
 
@@ -169,33 +238,33 @@ func GetProviderActivityRawData(ctx context.Context, db *sqlx.DB, providerID int
 }
 
 type EnduranceActivity struct {
-	ID                    uuid.UUID       `json:"id"`
-	ProviderID            int             `json:"providerId"`
-	AthleteID             uuid.UUID       `json:"athleteId"`
-	ProviderRawActivityID uuid.UUID       `json:"providerRawActivityId"`
-	Name                  string          `json:"name"`
-	Description           string          `json:"description,omitzero"`
-	Sport                 stride.Sport    `json:"sport"`
-	StartTime             time.Time       `json:"startTime"`
-	EndTime               time.Time       `json:"endTime"`
-	IanaTimezone          string          `json:"ianaTimezone,omitzero"`
-	UTCOffset             *int32          `json:"utcOffset,omitempty"`
-	ElapsedTime           int             `json:"elapsedTime"`
-	MovingTime            int             `json:"movingTime"`
-	Distance              int             `json:"distance"`
-	ElevGain              *int32          `json:"elevGain"`
-	ElevLoss              *int32          `json:"elevLoss"`
-	AvgSpeed              float64         `json:"avgSpeed"`
-	AvgHR                 int16           `json:"avgHR,omitzero"`
-	MaxHR                 int16           `json:"maxHR,omitzero"`
-	SummaryPolyline       string          `json:"summaryPolyline,omitzero"`
-	SummaryRoute          string          `json:"summaryRoute,omitzero"`
-	GpxFileURI            string          `json:"gpxFileURI,omitzero"`
-	FitFileURI            string          `json:"fitFileURI,omitzero"`
-	HrZoneDistribution    json.RawMessage `json:"hrZoneDistribution,omitempty"`
-	CreatedAt             time.Time       `json:"createdAt"`
-	UpdatedAt             time.Time       `json:"updatedAt,omitzero"`
-	DeletedAt             time.Time       `json:"deletedAt,omitzero"`
+	ID                 uuid.UUID       `json:"id"`
+	ProviderID         int             `json:"providerId"`
+	AthleteID          uuid.UUID       `json:"athleteId"`
+	IsManual           bool            `json:"isManual,omitzero"`
+	Name               string          `json:"name"`
+	Description        string          `json:"description,omitzero"`
+	Sport              stride.Sport    `json:"sport"`
+	StartTime          time.Time       `json:"startTime"`
+	EndTime            time.Time       `json:"endTime"`
+	IanaTimezone       string          `json:"ianaTimezone,omitzero"`
+	UTCOffset          *int32          `json:"utcOffset,omitempty"`
+	ElapsedTime        int             `json:"elapsedTime"`
+	MovingTime         int             `json:"movingTime"`
+	Distance           int             `json:"distance"`
+	ElevGain           *int32          `json:"elevGain"`
+	ElevLoss           *int32          `json:"elevLoss"`
+	AvgSpeed           float64         `json:"avgSpeed"`
+	AvgHR              int16           `json:"avgHR,omitzero"`
+	MaxHR              int16           `json:"maxHR,omitzero"`
+	SummaryPolyline    string          `json:"summaryPolyline,omitzero"`
+	SummaryRoute       string          `json:"summaryRoute,omitzero"`
+	GpxFileURI         string          `json:"gpxFileURI,omitzero"`
+	FitFileURI         string          `json:"fitFileURI,omitzero"`
+	HrZoneDistribution json.RawMessage `json:"hrZoneDistribution,omitempty"`
+	CreatedAt          time.Time       `json:"createdAt"`
+	UpdatedAt          time.Time       `json:"updatedAt,omitzero"`
+	DeletedAt          time.Time       `json:"deletedAt,omitzero"`
 
 	Provider *provider.Data `json:"provider"`
 	Tags     []*ActivityTag `json:"tags"`
@@ -218,8 +287,11 @@ func NewEnduranceActivity(a models.Vo2ActivitiesEndurance) *EnduranceActivity {
 	}
 
 	var summaryRoute string
-	if a.SummaryRoute != nil {
-		summaryRoute = a.SummaryRoute.(string)
+	switch route := a.SummaryRoute.(type) {
+	case string:
+		summaryRoute = route
+	case []byte:
+		summaryRoute = string(route)
 	}
 
 	var hrZoneDistribution json.RawMessage
@@ -228,30 +300,30 @@ func NewEnduranceActivity(a models.Vo2ActivitiesEndurance) *EnduranceActivity {
 	}
 
 	return &EnduranceActivity{
-		ID:                    a.ID,
-		ProviderID:            int(a.ProviderID),
-		AthleteID:             a.AthleteID,
-		ProviderRawActivityID: a.ProviderRawActivityID,
-		Name:                  a.Name,
-		Description:           a.Description.String,
-		Sport:                 stride.Sport(a.Sport),
-		StartTime:             a.StartTime,
-		EndTime:               a.EndTime,
-		IanaTimezone:          a.IanaTimezone.String,
-		UTCOffset:             utcOffset,
-		ElapsedTime:           int(a.ElapsedTime),
-		MovingTime:            int(a.MovingTime),
-		Distance:              int(a.Distance),
-		ElevGain:              elevationGain,
-		ElevLoss:              elevationLoss,
-		AvgSpeed:              a.AvgSpeed,
-		AvgHR:                 int16(a.AvgHr.Int32),
-		MaxHR:                 int16(a.MaxHr.Int32),
-		SummaryPolyline:       a.SummaryPolyline.String,
-		SummaryRoute:          summaryRoute,
-		GpxFileURI:            a.GpxFileUri.String,
-		FitFileURI:            a.FitFileUri.String,
-		HrZoneDistribution:    hrZoneDistribution,
+		ID:                 a.ID,
+		ProviderID:         int(a.PrimaryProviderID),
+		AthleteID:          a.AthleteID,
+		IsManual:           a.IsManual,
+		Name:               a.Name,
+		Description:        a.Description.String,
+		Sport:              stride.Sport(a.Sport),
+		StartTime:          a.StartTime,
+		EndTime:            a.EndTime,
+		IanaTimezone:       a.IanaTimezone.String,
+		UTCOffset:          utcOffset,
+		ElapsedTime:        int(a.ElapsedTime),
+		MovingTime:         int(a.MovingTime),
+		Distance:           int(a.Distance),
+		ElevGain:           elevationGain,
+		ElevLoss:           elevationLoss,
+		AvgSpeed:           a.AvgSpeed,
+		AvgHR:              int16(a.AvgHr.Int32),
+		MaxHR:              int16(a.MaxHr.Int32),
+		SummaryPolyline:    a.SummaryPolyline.String,
+		SummaryRoute:       summaryRoute,
+		GpxFileURI:         a.GpxFileUri.String,
+		FitFileURI:         a.FitFileUri.String,
+		HrZoneDistribution: hrZoneDistribution,
 	}
 }
 
@@ -342,30 +414,30 @@ func (a *EnduranceActivity) ToUpsertParams() models.UpsertActivityEnduranceParam
 	}
 
 	return models.UpsertActivityEnduranceParams{
-		ID:                    a.ID,
-		ProviderID:            int32(a.ProviderID),
-		AthleteID:             a.AthleteID,
-		ProviderRawActivityID: a.ProviderRawActivityID,
-		Name:                  a.Name,
-		Description:           sql.NullString{String: a.Description, Valid: true},
-		Sport:                 string(a.Sport),
-		StartTime:             a.StartTime,
-		EndTime:               a.EndTime,
-		IanaTimezone:          sql.NullString{String: a.IanaTimezone, Valid: true},
-		UtcOffset:             database.ToNullInt32FromPtr(a.UTCOffset),
-		ElapsedTime:           int32(a.ElapsedTime),
-		MovingTime:            int32(a.MovingTime),
-		Distance:              int32(a.Distance),
-		ElevGain:              database.ToNullInt32FromPtr(a.ElevGain),
-		ElevLoss:              database.ToNullInt32FromPtr(a.ElevLoss),
-		AvgSpeed:              a.AvgSpeed,
-		AvgHr:                 sql.NullInt32{Int32: int32(a.AvgHR), Valid: true},
-		MaxHr:                 sql.NullInt32{Int32: int32(a.MaxHR), Valid: true},
-		SummaryPolyline:       sql.NullString{String: a.SummaryPolyline, Valid: true},
-		SummaryRoute:          a.SummaryRoute,
-		GpxFileUri:            sql.NullString{String: a.GpxFileURI, Valid: true},
-		FitFileUri:            sql.NullString{String: a.FitFileURI, Valid: true},
-		HrZoneDistribution:    hrZoneDist,
+		ID:                 a.ID,
+		PrimaryProviderID:  int32(a.ProviderID),
+		AthleteID:          a.AthleteID,
+		Name:               a.Name,
+		Description:        sql.NullString{String: a.Description, Valid: true},
+		Sport:              string(a.Sport),
+		StartTime:          a.StartTime,
+		EndTime:            a.EndTime,
+		IanaTimezone:       sql.NullString{String: a.IanaTimezone, Valid: true},
+		UtcOffset:          database.ToNullInt32FromPtr(a.UTCOffset),
+		ElapsedTime:        int32(a.ElapsedTime),
+		MovingTime:         int32(a.MovingTime),
+		Distance:           int32(a.Distance),
+		ElevGain:           database.ToNullInt32FromPtr(a.ElevGain),
+		ElevLoss:           database.ToNullInt32FromPtr(a.ElevLoss),
+		AvgSpeed:           a.AvgSpeed,
+		AvgHr:              sql.NullInt32{Int32: int32(a.AvgHR), Valid: true},
+		MaxHr:              sql.NullInt32{Int32: int32(a.MaxHR), Valid: true},
+		SummaryPolyline:    sql.NullString{String: a.SummaryPolyline, Valid: true},
+		SummaryRoute:       a.SummaryRoute,
+		GpxFileUri:         sql.NullString{String: a.GpxFileURI, Valid: true},
+		FitFileUri:         sql.NullString{String: a.FitFileURI, Valid: true},
+		HrZoneDistribution: hrZoneDist,
+		IsManual:           a.IsManual,
 	}
 }
 

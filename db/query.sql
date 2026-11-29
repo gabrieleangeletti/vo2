@@ -1,12 +1,11 @@
 -- name: UpsertActivityEndurance :one
 INSERT INTO vo2.activities_endurance
-	(id, provider_id, athlete_id, provider_raw_activity_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, hr_zone_distribution)
+	(id, primary_provider_id, athlete_id, name, description, sport, start_time, end_time, iana_timezone, utc_offset, elapsed_time, moving_time, distance, elev_gain, elev_loss, avg_speed, avg_hr, max_hr, summary_polyline, summary_route, gpx_file_uri, fit_file_uri, hr_zone_distribution, is_manual)
 VALUES
 	(
 		@id,
-    	@provider_id,
+    	@primary_provider_id,
     	@athlete_id,
-    	@provider_raw_activity_id,
     	@name,
     	@description,
     	@sport,
@@ -26,11 +25,13 @@ VALUES
     	NULLIF(@summary_route, ''),
     	@gpx_file_uri,
     	@fit_file_uri,
-    	@hr_zone_distribution
+    	@hr_zone_distribution,
+    	@is_manual
 )
 ON CONFLICT
-	(provider_id, athlete_id, provider_raw_activity_id)
+	(id)
 DO UPDATE SET
+	primary_provider_id = @primary_provider_id,
 	name = @name,
 	description = @description,
 	sport = @sport,
@@ -50,15 +51,9 @@ DO UPDATE SET
 	summary_route = NULLIF(@summary_route, ''),
 	gpx_file_uri = @gpx_file_uri,
 	fit_file_uri = @fit_file_uri,
-	hr_zone_distribution = @hr_zone_distribution
+	hr_zone_distribution = @hr_zone_distribution,
+	is_manual = @is_manual
 RETURNING *;
-
--- name: GetActivityEnduranceID :one
-SELECT id FROM vo2.activities_endurance
-WHERE provider_id = @provider_id
-  AND athlete_id = @athlete_id
-  AND provider_raw_activity_id = @provider_raw_activity_id;
-
 
 -- name: UpsertActivityThresholdAnalysis :one
 INSERT INTO vo2.activities_threshold_analysis (
@@ -105,13 +100,22 @@ WHERE
 
 -- name: ListAthleteActivitiesEndurance :many
 SELECT
-	*
-FROM vo2.activities_endurance
+	a.*
+FROM vo2.activities_endurance a
 WHERE
-	provider_id = sqlc.arg(provider_id) AND
-	athlete_id = sqlc.arg(athlete_id)
+	a.athlete_id = sqlc.arg(athlete_id) AND
+	(
+		sqlc.arg(provider_id)::int = 0 OR
+		EXISTS (
+			SELECT 1
+			FROM vo2.provider_activity_raw_data r
+			WHERE
+				r.activity_endurance_id = a.id AND
+				r.provider_id = sqlc.arg(provider_id)
+		)
+	)
 ORDER BY
-    start_time DESC;
+    a.start_time DESC;
 
 -- name: ListActivitiesEnduranceById :many
 SELECT
@@ -127,9 +131,18 @@ FROM vo2.activities_endurance a
 JOIN vo2.activities_endurance_tags at ON at.activity_id = a.id
 JOIN vo2.activity_tags t ON at.tag_id = t.id
 WHERE
-	a.provider_id = sqlc.arg(provider_id) AND
 	a.athlete_id = sqlc.arg(athlete_id) AND
-	lower(t.name) = lower(sqlc.arg(tag))
+	lower(t.name) = lower(sqlc.arg(tag)) AND
+	(
+		sqlc.arg(provider_id)::int = 0 OR
+		EXISTS (
+			SELECT 1
+			FROM vo2.provider_activity_raw_data r
+			WHERE
+				r.activity_endurance_id = a.id AND
+				r.provider_id = sqlc.arg(provider_id)
+		)
+	)
 ORDER BY
     a.start_time DESC;
 
@@ -144,9 +157,8 @@ WHERE
 
 -- name: UpsertAthlete :one
 INSERT INTO vo2.athletes
-    (user_id, age, height_cm, country, gender, first_name, last_name, display_name, email)
+    (age, height_cm, country, gender, first_name, last_name, display_name, email)
 VALUES (
-	@user_id,
 	@age,
 	@height_cm,
 	@country,
@@ -155,7 +167,7 @@ VALUES (
 	@last_name,
 	@display_name,
 	@email)
-ON CONFLICT (user_id) DO UPDATE SET
+ON CONFLICT (email) DO UPDATE SET
 	age = @age,
 	height_cm = @height_cm,
 	country = @country,
@@ -174,14 +186,6 @@ FROM
 WHERE
     id = $1;
 
--- name: GetUserAthletes :many
-SELECT
-    *
-FROM
-    vo2.athletes
-WHERE
-    user_id = @user_id;
-
 -- name: GetAthleteRunningYTDVolume :one
 SELECT
     COALESCE(SUM(a.distance), 0)::int AS total_distance_meters,
@@ -189,10 +193,19 @@ SELECT
     COALESCE(SUM(a.elev_gain), 0)::int AS total_elevation_gain_meters,
     COUNT(*)::int AS activity_count
 FROM vo2.activities_endurance a
-JOIN vo2.providers p ON a.provider_id = p.id
 WHERE
     a.athlete_id = @athlete_id
-    AND p.slug = @provider_slug
+    AND (
+        @provider_slug::text = '' OR
+        EXISTS (
+            SELECT 1
+            FROM vo2.provider_activity_raw_data r
+            JOIN vo2.providers p ON p.id = r.provider_id
+            WHERE
+                r.activity_endurance_id = a.id AND
+                p.slug = @provider_slug
+        )
+    )
     AND a.start_time >= date_trunc('year', NOW())
     AND lower(a.sport) IN ('running', 'trail-running');
 
@@ -238,12 +251,21 @@ period_data AS (
         (array_agg(a.elev_gain ORDER BY a.elapsed_time DESC))[1]::int AS longest_elevation_gain_meters
 
     FROM vo2.activities_endurance a
-    JOIN vo2.providers p ON a.provider_id = p.id
     JOIN selected_sports ss ON lower(a.sport) = ss.sport
     WHERE
         a.athlete_id = @athlete_id
-        AND p.slug = @provider_slug
         AND a.start_time >= @start_date::timestamptz
+        AND (
+            @provider_slug::text = '' OR
+            EXISTS (
+                SELECT 1
+                FROM vo2.provider_activity_raw_data r
+                JOIN vo2.providers p ON p.id = r.provider_id
+                WHERE
+                    r.activity_endurance_id = a.id AND
+                    p.slug = @provider_slug
+            )
+        )
     GROUP BY period_ts, lower(a.sport)
 ),
 hr_zone_agg AS (
@@ -262,13 +284,22 @@ hr_zone_agg AS (
             z.zone,
             SUM(z.seconds::integer) AS total_seconds
         FROM vo2.activities_endurance a
-        JOIN vo2.providers p ON a.provider_id = p.id
         JOIN selected_sports ss ON lower(a.sport) = ss.sport
         CROSS JOIN LATERAL jsonb_each_text(a.hr_zone_distribution) AS z(zone, seconds)
         WHERE
             a.athlete_id = @athlete_id
-            AND p.slug = @provider_slug
             AND a.start_time >= @start_date::timestamptz
+            AND (
+                @provider_slug::text = '' OR
+                EXISTS (
+                    SELECT 1
+                    FROM vo2.provider_activity_raw_data r
+                    JOIN vo2.providers p ON p.id = r.provider_id
+                    WHERE
+                        r.activity_endurance_id = a.id AND
+                        p.slug = @provider_slug
+                )
+            )
             AND a.hr_zone_distribution IS NOT NULL
         GROUP BY 
             CASE
@@ -306,3 +337,54 @@ LEFT JOIN hr_zone_agg hza
     ON period_sports.period_ts = hza.period_ts
     AND period_sports.sport = hza.sport
 ORDER BY period_sports.sport, period_sports.period_ts;
+
+-- name: FindActivityEnduranceCandidates :many
+SELECT
+	a.id,
+	a.sport,
+	a.start_time,
+	a.elapsed_time,
+	a.distance,
+	a.is_manual,
+	ABS(EXTRACT(EPOCH FROM (a.start_time - sqlc.arg(start_time)::timestamptz)))::int AS time_diff_seconds,
+	CAST(
+		CASE
+			WHEN a.summary_route IS NOT NULL AND sqlc.arg(summary_route)::text <> ''
+			THEN postgis.ST_HausdorffDistance(a.summary_route, postgis.ST_GeomFromText(sqlc.arg(summary_route)::text, 4326))
+			ELSE -1
+		END
+	AS double precision) AS route_distance_meters,
+	COALESCE((
+		SELECT p.priority
+		FROM vo2.provider_activity_raw_data pr
+		JOIN vo2.providers p ON p.id = pr.provider_id
+		WHERE pr.activity_endurance_id = a.id AND pr.is_primary
+	), 0)::int AS primary_priority
+FROM vo2.activities_endurance a
+WHERE
+	a.athlete_id = sqlc.arg(athlete_id) AND
+	a.sport = ANY(sqlc.arg(sports)::text[]) AND
+	a.deleted_at IS NULL AND
+	a.start_time BETWEEN
+		sqlc.arg(start_time)::timestamptz - make_interval(secs => sqlc.arg(max_time_diff_seconds)::int) AND
+		sqlc.arg(start_time)::timestamptz + make_interval(secs => sqlc.arg(max_time_diff_seconds)::int)
+ORDER BY time_diff_seconds;
+
+-- name: SetProviderActivitySource :exec
+UPDATE vo2.provider_activity_raw_data
+SET activity_endurance_id = @activity_endurance_id::uuid,
+	is_primary = @is_primary
+WHERE id = @id;
+
+-- name: ClearPrimaryProviderActivity :exec
+UPDATE vo2.provider_activity_raw_data
+SET is_primary = FALSE
+WHERE activity_endurance_id = @activity_endurance_id::uuid AND is_primary;
+
+-- name: GetActivityEndurancePrimarySource :one
+SELECT
+	r.provider_id,
+	p.priority
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = @activity_endurance_id::uuid AND r.is_primary;

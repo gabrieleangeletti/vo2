@@ -151,6 +151,7 @@ type Vo2ProviderConnectionType string
 
 const (
 	Vo2ProviderConnectionTypeOauth2 Vo2ProviderConnectionType = "oauth2"
+	Vo2ProviderConnectionTypeApiKey Vo2ProviderConnectionType = "api_key"
 )
 
 func (e *Vo2ProviderConnectionType) Scan(src interface{}) error {
@@ -188,12 +189,54 @@ func (ns NullVo2ProviderConnectionType) Value() (driver.Value, error) {
 	return string(ns.Vo2ProviderConnectionType), nil
 }
 
+type Vo2RouteProfileType string
+
+const (
+	Vo2RouteProfileTypeFlat       Vo2RouteProfileType = "flat"
+	Vo2RouteProfileTypeRolling    Vo2RouteProfileType = "rolling"
+	Vo2RouteProfileTypeSummit     Vo2RouteProfileType = "summit"
+	Vo2RouteProfileTypeOutAndBack Vo2RouteProfileType = "out_and_back"
+)
+
+func (e *Vo2RouteProfileType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = Vo2RouteProfileType(s)
+	case string:
+		*e = Vo2RouteProfileType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for Vo2RouteProfileType: %T", src)
+	}
+	return nil
+}
+
+type NullVo2RouteProfileType struct {
+	Vo2RouteProfileType Vo2RouteProfileType
+	Valid               bool // Valid is true if Vo2RouteProfileType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullVo2RouteProfileType) Scan(value interface{}) error {
+	if value == nil {
+		ns.Vo2RouteProfileType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.Vo2RouteProfileType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullVo2RouteProfileType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.Vo2RouteProfileType), nil
+}
+
 // Endurance activities
 type Vo2ActivitiesEndurance struct {
-	ID                    uuid.UUID
-	ProviderID            int32
-	AthleteID             uuid.UUID
-	ProviderRawActivityID uuid.UUID
+	ID        uuid.UUID
+	AthleteID uuid.UUID
 	// Name of the activity, as given by the original provider.
 	Name string
 	// Description of the activity, as given by the original provider.
@@ -236,6 +279,9 @@ type Vo2ActivitiesEndurance struct {
 	UpdatedAt          sql.NullTime
 	DeletedAt          sql.NullTime
 	HrZoneDistribution pqtype.NullRawMessage
+	RouteID            uuid.NullUUID
+	PrimaryProviderID  int32
+	IsManual           bool
 }
 
 type Vo2ActivitiesEnduranceTag struct {
@@ -265,7 +311,6 @@ type Vo2ActivityTag struct {
 
 type Vo2Athlete struct {
 	ID          uuid.UUID
-	UserID      uuid.UUID
 	Age         int16
 	HeightCm    int16
 	Country     string
@@ -327,6 +372,15 @@ type Vo2AthleteMeasurementHistory struct {
 	DeletedAt    sql.NullTime
 }
 
+type Vo2AthleteProviderAccount struct {
+	AthleteID  uuid.UUID
+	ProviderID int32
+	ExternalID sql.NullString
+	CreatedAt  sql.NullTime
+	UpdatedAt  sql.NullTime
+	DeletedAt  sql.NullTime
+}
+
 type Vo2Provider struct {
 	ID             int32
 	Name           string
@@ -336,6 +390,7 @@ type Vo2Provider struct {
 	CreatedAt      sql.NullTime
 	UpdatedAt      sql.NullTime
 	DeletedAt      sql.NullTime
+	Priority       int32
 }
 
 type Vo2ProviderActivityRawDatum struct {
@@ -352,27 +407,38 @@ type Vo2ProviderActivityRawDatum struct {
 	CreatedAt           sql.NullTime
 	UpdatedAt           sql.NullTime
 	DeletedAt           sql.NullTime
+	ActivityEnduranceID uuid.NullUUID
+	IsPrimary           bool
 }
 
 type Vo2ProviderOauth2Credential struct {
 	ID           int32
 	ProviderID   int32
-	UserID       uuid.UUID
 	AccessToken  string
 	RefreshToken string
 	ExpiresAt    time.Time
 	CreatedAt    sql.NullTime
 	UpdatedAt    sql.NullTime
 	DeletedAt    sql.NullTime
+	AthleteID    uuid.UUID
 }
 
-type Vo2User struct {
-	ID             uuid.UUID
-	ProviderID     int32
-	UserExternalID string
-	CreatedAt      sql.NullTime
-	UpdatedAt      sql.NullTime
-	DeletedAt      sql.NullTime
+type Vo2Route struct {
+	ID                  uuid.UUID
+	Name                string
+	Description         sql.NullString
+	CanonicalRoute      interface{}
+	Waypoint25Percent   interface{}
+	DistanceMeters      float64
+	ElevationGainMeters float64
+	ElevationLossMeters float64
+	IsLoop              bool
+	MaxElevationMeters  float64
+	MinElevationMeters  float64
+	ProfileType         Vo2RouteProfileType
+	CreatedAt           sql.NullTime
+	UpdatedAt           sql.NullTime
+	DeletedAt           sql.NullTime
 }
 
 type Vo2WebhookVerification struct {

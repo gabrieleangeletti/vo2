@@ -18,6 +18,7 @@ type ConnectionType string
 
 const (
 	OAuth2ConnectionType ConnectionType = "oauth2"
+	APIKeyConnectionType ConnectionType = "api_key"
 )
 
 type Provider struct {
@@ -26,6 +27,7 @@ type Provider struct {
 	Slug           string         `json:"slug" db:"slug"`
 	ConnectionType ConnectionType `json:"connection_type" db:"connection_type"`
 	Description    string         `json:"description" db:"description"`
+	Priority       int            `json:"priority" db:"priority"`
 	CreatedAt      time.Time      `json:"createdAt" db:"created_at"`
 	UpdatedAt      sql.NullTime   `json:"updatedAt" db:"updated_at"`
 	DeletedAt      sql.NullTime   `json:"deletedAt" db:"deleted_at"`

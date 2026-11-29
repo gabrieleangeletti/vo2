@@ -67,12 +67,7 @@ func (d *StravaDriver) RefreshToken(ctx context.Context, refreshToken string) (*
 }
 
 func EnsureValidCredentials[C any, A any](ctx context.Context, db *sqlx.DB, driver ProviderDriver[C, A], prov *provider.Provider, athleteID uuid.UUID) (*ProviderOAuth2Credentials, error) {
-	user, err := GetAthleteUser(ctx, db, athleteID)
-	if err != nil {
-		return nil, err
-	}
-
-	credentials, err := GetProviderOAuth2Credentials(db, prov.ID, user.ID)
+	credentials, err := GetProviderOAuth2Credentials(db, prov.ID, athleteID)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +79,7 @@ func EnsureValidCredentials[C any, A any](ctx context.Context, db *sqlx.DB, driv
 		}
 		defer tx.Rollback()
 
-		err = tx.Get(credentials, "SELECT * FROM vo2.provider_oauth2_credentials WHERE provider_id = $1 AND user_id = $2 FOR UPDATE", prov.ID, user.ID)
+		err = tx.Get(credentials, "SELECT * FROM vo2.provider_oauth2_credentials WHERE provider_id = $1 AND athlete_id = $2 FOR UPDATE", prov.ID, athleteID)
 		if err != nil {
 			return nil, err
 		}
@@ -111,7 +106,7 @@ func EnsureValidCredentials[C any, A any](ctx context.Context, db *sqlx.DB, driv
 type ProviderOAuth2Credentials struct {
 	ID           int          `json:"id" db:"id"`
 	ProviderID   int          `json:"providerId" db:"provider_id"`
-	UserID       uuid.UUID    `json:"userId" db:"user_id"`
+	AthleteID    uuid.UUID    `json:"athleteId" db:"athlete_id"`
 	AccessToken  string       `json:"accessToken" db:"access_token"`
 	RefreshToken string       `json:"refresh_Token" db:"refresh_token"`
 	ExpiresAt    time.Time    `json:"expiresAt" db:"expires_at"`
@@ -127,14 +122,14 @@ func (c *ProviderOAuth2Credentials) Expired(buffer time.Duration) bool {
 func (c *ProviderOAuth2Credentials) Save(ctx context.Context, db *sqlx.DB) error {
 	_, err := db.ExecContext(ctx, `
 	INSERT INTO vo2.provider_oauth2_credentials
-		(provider_id, user_id, access_token, refresh_token, expires_at)
+		(provider_id, athlete_id, access_token, refresh_token, expires_at)
 	VALUES
 		($1, $2, $3, $4, $5)
 	ON CONFLICT
-		(provider_id, user_id)
+		(provider_id, athlete_id)
 	DO UPDATE SET
 		access_token = $3, refresh_token = $4, expires_at = $5
-	`, c.ProviderID, c.UserID, c.AccessToken, c.RefreshToken, c.ExpiresAt)
+	`, c.ProviderID, c.AthleteID, c.AccessToken, c.RefreshToken, c.ExpiresAt)
 	if err != nil {
 		return err
 	}
@@ -145,14 +140,14 @@ func (c *ProviderOAuth2Credentials) Save(ctx context.Context, db *sqlx.DB) error
 func (c *ProviderOAuth2Credentials) SaveTx(ctx context.Context, tx *sqlx.Tx) error {
 	_, err := tx.ExecContext(ctx, `
 	INSERT INTO vo2.provider_oauth2_credentials
-		(provider_id, user_id, access_token, refresh_token, expires_at)
+		(provider_id, athlete_id, access_token, refresh_token, expires_at)
 	VALUES
 		($1, $2, $3, $4, $5)
 	ON CONFLICT
-		(provider_id, user_id)
+		(provider_id, athlete_id)
 	DO UPDATE SET
 		access_token = $3, refresh_token = $4, expires_at = $5
-	`, c.ProviderID, c.UserID, c.AccessToken, c.RefreshToken, c.ExpiresAt)
+	`, c.ProviderID, c.AthleteID, c.AccessToken, c.RefreshToken, c.ExpiresAt)
 	if err != nil {
 		return err
 	}
@@ -160,10 +155,10 @@ func (c *ProviderOAuth2Credentials) SaveTx(ctx context.Context, tx *sqlx.Tx) err
 	return nil
 }
 
-func GetProviderOAuth2Credentials(db *sqlx.DB, providerID int, userID uuid.UUID) (*ProviderOAuth2Credentials, error) {
+func GetProviderOAuth2Credentials(db *sqlx.DB, providerID int, athleteID uuid.UUID) (*ProviderOAuth2Credentials, error) {
 	var credentials ProviderOAuth2Credentials
 
-	err := db.Get(&credentials, "SELECT * FROM vo2.provider_oauth2_credentials WHERE provider_id = $1 AND user_id = $2", providerID, userID)
+	err := db.Get(&credentials, "SELECT * FROM vo2.provider_oauth2_credentials WHERE provider_id = $1 AND athlete_id = $2", providerID, athleteID)
 	if err != nil {
 		return nil, err
 	}

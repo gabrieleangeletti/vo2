@@ -8,7 +8,6 @@ import (
 func newAthlete(m models.Vo2Athlete) *vo2.Athlete {
 	return &vo2.Athlete{
 		ID:          m.ID,
-		UserID:      m.UserID,
 		Age:         m.Age,
 		HeightCm:    m.HeightCm,
 		Country:     m.Country,
