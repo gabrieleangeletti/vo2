@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 
 	"github.com/gabrieleangeletti/vo2/internal"
@@ -98,6 +99,10 @@ func garminSyncCmd(cfg config) *cobra.Command {
 			ctx := cmd.Context()
 			handler := internal.NewHandler(cfg.DB)
 
+			progress := func(total int) *progressbar.ProgressBar {
+				return progressbar.Default(int64(total))
+			}
+
 			for monthStart := firstOfMonth(start); monthStart.Before(end); monthStart = monthStart.AddDate(0, 1, 0) {
 				monthEnd := monthStart.AddDate(0, 1, 0)
 				if monthEnd.After(end) {
@@ -112,7 +117,7 @@ func garminSyncCmd(cfg config) *cobra.Command {
 					EndTime:    monthEnd,
 				}
 
-				if err := handler.ProcessHistoricalDataTask(ctx, task); err != nil {
+				if err := handler.ProcessGarminHistoricalDataTask(ctx, task, progress); err != nil {
 					log.Fatal(err)
 				}
 			}

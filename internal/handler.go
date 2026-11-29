@@ -129,7 +129,7 @@ func (h *Handler) ProcessHistoricalDataTask(ctx context.Context, task Historical
 	case "strava":
 		return h.processStravaHistoricalDataTask(ctx, task, prov)
 	case "garmin":
-		return h.processGarminHistoricalDataTask(ctx, task, prov)
+		return h.processGarminHistoricalDataTask(ctx, task, prov, nil)
 	default:
 		return fmt.Errorf("%w: %s", provider.ErrUnsupportedProvider, prov.Slug)
 	}

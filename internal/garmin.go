@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/schollz/progressbar/v3"
 
 	"github.com/gabrieleangeletti/stride"
 	"github.com/gabrieleangeletti/stride/garmin"
@@ -32,7 +33,16 @@ func (g garminActivityTimeseries) ToTimeseries(startTime time.Time) (*stride.Act
 	return &timeseries, nil
 }
 
-func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task HistoricalDataTask, prov *provider.Provider) error {
+func (h *Handler) ProcessGarminHistoricalDataTask(ctx context.Context, task HistoricalDataTask, progress func(total int) *progressbar.ProgressBar) error {
+	prov, err := provider.GetByID(h.db, task.ProviderID)
+	if err != nil {
+		return fmt.Errorf("failed to get provider: %w", err)
+	}
+
+	return h.processGarminHistoricalDataTask(ctx, task, prov, progress)
+}
+
+func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task HistoricalDataTask, prov *provider.Provider, progress func(total int) *progressbar.ProgressBar) error {
 	client := NewGarminDriver().NewClient()
 
 	summaries, err := GetGarminActivitySummaries(ctx, client, task.StartTime, task.EndTime)
@@ -52,9 +62,19 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 
 	slog.Info("Processing Garmin historical activities", "athleteId", task.AthleteID, "activityCount", len(summaries), "startTime", task.StartTime, "endTime", task.EndTime)
 
+	var bar *progressbar.ProgressBar
+	if progress != nil {
+		bar = progress(len(summaries))
+	}
+
 	processed := 0
+	failed := 0
 
 	for _, summary := range summaries {
+		if bar != nil {
+			_ = bar.Add(1)
+		}
+
 		if summary.IsParent {
 			continue
 		}
@@ -65,7 +85,10 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 				continue
 			}
 
-			return err
+			failed++
+			slog.Error("Failed to determine Garmin activity type", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+
+			continue
 		}
 
 		if !isEndurance {
@@ -78,13 +101,24 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 		}
 
 		if err := h.storeGarminActivity(ctx, client, prov, task.AthleteID, summary); err != nil {
-			return err
+			if errors.Is(err, stride.ErrRateLimitExceeded) {
+				return err
+			}
+
+			failed++
+			slog.Error("Failed to process Garmin activity", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+
+			continue
 		}
 
 		processed++
 	}
 
-	slog.Info("Successfully processed Garmin historical activities", "athleteId", task.AthleteID, "processedCount", processed)
+	if bar != nil {
+		_ = bar.Finish()
+	}
+
+	slog.Info("Successfully processed Garmin historical activities", "athleteId", task.AthleteID, "processedCount", processed, "failedCount", failed)
 
 	return nil
 }
