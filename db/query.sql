@@ -388,3 +388,26 @@ SELECT
 FROM vo2.provider_activity_raw_data r
 JOIN vo2.providers p ON p.id = r.provider_id
 WHERE r.activity_endurance_id = @activity_endurance_id::uuid AND r.is_primary;
+
+-- name: ListActivityEnduranceProviders :many
+SELECT
+	r.activity_endurance_id::uuid AS activity_endurance_id,
+	p.id,
+	p."name",
+	p.slug
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = ANY(@activity_endurance_ids::uuid[])
+ORDER BY p.priority DESC, p.id;
+
+-- name: ListActivityEnduranceSources :many
+SELECT
+	r.id,
+	r.activity_endurance_id::uuid AS activity_endurance_id,
+	r.provider_id,
+	r.is_primary,
+	p.priority
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = ANY(@activity_endurance_ids::uuid[])
+ORDER BY p.priority DESC, r.created_at ASC, r.id;

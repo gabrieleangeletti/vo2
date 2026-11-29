@@ -23,6 +23,7 @@ func newProviderCmd(cfg config) *cobra.Command {
 	}
 
 	cmd.AddCommand(stravaCmd)
+	cmd.AddCommand(newGarminCmd(cfg))
 	stravaCmd.AddCommand(stravaWebhookCmd)
 	stravaCmd.AddCommand(stravaAuthCmd())
 

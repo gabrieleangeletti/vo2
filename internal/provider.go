@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
+	"github.com/gabrieleangeletti/stride/garmin"
 	"github.com/gabrieleangeletti/stride/strava"
 	"github.com/gabrieleangeletti/vo2/provider"
 	"github.com/gabrieleangeletti/vo2/util"
@@ -39,6 +40,20 @@ func NewStravaDriver() *StravaDriver {
 		clientID:     util.GetSecret("STRAVA_CLIENT_ID", true),
 		clientSecret: util.GetSecret("STRAVA_CLIENT_SECRET", true),
 	}
+}
+
+type GarminDriver struct {
+	apiKey string
+}
+
+func NewGarminDriver() *GarminDriver {
+	return &GarminDriver{
+		apiKey: util.GetSecret("GARMIN_PERSONAL_API_KEY", true),
+	}
+}
+
+func (d *GarminDriver) NewClient() *garmin.Client {
+	return garmin.NewClient(d.apiKey)
 }
 
 func (d *StravaDriver) NewClient(accessToken string) *strava.Client {

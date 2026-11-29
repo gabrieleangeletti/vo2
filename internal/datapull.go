@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"time"
@@ -8,8 +9,19 @@ import (
 	"github.com/schollz/progressbar/v3"
 
 	"github.com/gabrieleangeletti/stride"
+	"github.com/gabrieleangeletti/stride/garmin"
 	"github.com/gabrieleangeletti/stride/strava"
 )
+
+func GetGarminActivitySummaries(ctx context.Context, client *garmin.Client, startTime, endTime time.Time) ([]garmin.ActivitySummary, error) {
+	start := startTime
+	end := endTime.Add(-time.Second)
+
+	return client.AllActivities(ctx, garmin.ActivityFilter{
+		StartDate: &start,
+		EndDate:   &end,
+	})
+}
 
 func GetStravaActivitySummaries(client *strava.Client, startTime, endTime time.Time) ([]strava.ActivitySummary, error) {
 	page := 1

@@ -40,6 +40,17 @@ func GetAthleteProviderAccount(ctx context.Context, db *sqlx.DB, providerID int,
 	return &account, nil
 }
 
+func GetProviderAthleteAccounts(ctx context.Context, db *sqlx.DB, providerID int) ([]*AthleteProviderAccount, error) {
+	var accounts []*AthleteProviderAccount
+
+	err := db.SelectContext(ctx, &accounts, "SELECT * FROM vo2.athlete_provider_accounts WHERE provider_id = $1 AND deleted_at IS NULL", providerID)
+	if err != nil {
+		return nil, err
+	}
+
+	return accounts, nil
+}
+
 func UpsertAthleteProviderAccount(ctx context.Context, tx *sqlx.Tx, athleteID uuid.UUID, providerID int, externalID string) (*AthleteProviderAccount, error) {
 	var account AthleteProviderAccount
 

@@ -41,6 +41,8 @@ type ProviderActivityRawData struct {
 	DetailedActivityURI sql.NullString  `json:"detailedActivityUri" db:"detailed_activity_uri"`
 	ActivityEnduranceID uuid.NullUUID   `json:"activityEnduranceId" db:"activity_endurance_id"`
 	IsPrimary           bool            `json:"isPrimary" db:"is_primary"`
+	FitFileURI          string          `json:"-" db:"-"`
+	GpxFileURI          string          `json:"-" db:"-"`
 	CreatedAt           time.Time       `json:"createdAt" db:"created_at"`
 	UpdatedAt           sql.NullTime    `json:"updatedAt" db:"updated_at"`
 	DeletedAt           sql.NullTime    `json:"deletedAt" db:"deleted_at"`
@@ -96,6 +98,8 @@ func (a *ProviderActivityRawData) ToEnduranceActivity(prov stride.Provider) (*En
 			AvgSpeed:     act.AverageSpeed,
 			ElevGain:     elevGain,
 			IsManual:     act.Manual,
+			FitFileURI:   a.FitFileURI,
+			GpxFileURI:   a.GpxFileURI,
 		}
 
 		summaryPolyline := act.SummaryPolyline()
@@ -174,6 +178,8 @@ func (a *ProviderActivityRawData) ToEnduranceActivity(prov stride.Provider) (*En
 			ElevLoss:     elevLoss,
 			AvgHR:        int16(summary.AverageHR),
 			MaxHR:        int16(summary.MaxHR),
+			FitFileURI:   a.FitFileURI,
+			GpxFileURI:   a.GpxFileURI,
 		}, nil
 	default:
 		return nil, fmt.Errorf("%w: %d", provider.ErrUnsupportedProvider, a.ProviderID)
@@ -266,8 +272,9 @@ type EnduranceActivity struct {
 	UpdatedAt          time.Time       `json:"updatedAt,omitzero"`
 	DeletedAt          time.Time       `json:"deletedAt,omitzero"`
 
-	Provider *provider.Data `json:"provider"`
-	Tags     []*ActivityTag `json:"tags"`
+	Provider  *provider.Data   `json:"provider"`
+	Providers []*provider.Data `json:"providers,omitempty"`
+	Tags      []*ActivityTag   `json:"tags"`
 }
 
 func NewEnduranceActivity(a models.Vo2ActivitiesEndurance) *EnduranceActivity {

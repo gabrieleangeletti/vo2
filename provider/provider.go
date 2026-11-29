@@ -34,9 +34,9 @@ type Provider struct {
 }
 
 type Data struct {
-	ID   int    `db:"id"`
-	Name string `db:"name"`
-	Slug string `db:"slug"`
+	ID   int    `json:"id" db:"id"`
+	Name string `json:"name" db:"name"`
+	Slug string `json:"slug" db:"slug"`
 }
 
 func GetByID(db *sqlx.DB, id int) (*Provider, error) {

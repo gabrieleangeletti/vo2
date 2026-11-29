@@ -125,7 +125,17 @@ func (h *Handler) ProcessHistoricalDataTask(ctx context.Context, task Historical
 		return fmt.Errorf("failed to get provider: %w", err)
 	}
 
-	// TODO: make provider agnostic
+	switch prov.Slug {
+	case "strava":
+		return h.processStravaHistoricalDataTask(ctx, task, prov)
+	case "garmin":
+		return h.processGarminHistoricalDataTask(ctx, task, prov)
+	default:
+		return fmt.Errorf("%w: %s", provider.ErrUnsupportedProvider, prov.Slug)
+	}
+}
+
+func (h *Handler) processStravaHistoricalDataTask(ctx context.Context, task HistoricalDataTask, prov *provider.Provider) error {
 	driver := NewStravaDriver()
 
 	credentials, err := EnsureValidCredentials(ctx, h.db, driver, prov, task.AthleteID)
@@ -528,7 +538,32 @@ func stravaWebhookHandler(db *sqlx.DB, dbStore store.Store) func(http.ResponseWr
 	}
 }
 
+func (h *Handler) ProcessScheduledSync(ctx context.Context) error {
+	prov, err := provider.GetBySlug(h.db, "garmin")
+	if err != nil {
+		return fmt.Errorf("failed to get provider: %w", err)
+	}
+
+	accounts, err := GetProviderAthleteAccounts(ctx, h.db, prov.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get Garmin accounts: %w", err)
+	}
+
+	for _, account := range accounts {
+		err := queueHistoricalDataTasksForMonths(ctx, account.AthleteID, prov.ID, HistoricalDataTaskTypeActivity, scheduledSyncMonths)
+		if err != nil {
+			slog.Error("Failed to queue scheduled Garmin sync", "error", err, "athleteId", account.AthleteID)
+		}
+	}
+
+	return nil
+}
+
 func queueHistoricalDataTasks(ctx context.Context, athleteID uuid.UUID, providerID int, taskType HistoricalDataTaskType) error {
+	return queueHistoricalDataTasksForMonths(ctx, athleteID, providerID, taskType, fourYearsInMonths)
+}
+
+func queueHistoricalDataTasksForMonths(ctx context.Context, athleteID uuid.UUID, providerID int, taskType HistoricalDataTaskType, months int) error {
 	sqsClient, err := NewSQSClient()
 	if err != nil {
 		return fmt.Errorf("failed to create SQS client: %w", err)
@@ -536,7 +571,7 @@ func queueHistoricalDataTasks(ctx context.Context, athleteID uuid.UUID, provider
 
 	now := time.Now()
 
-	for i := range fourYearsInMonths {
+	for i := range months {
 		targetMonth := now.AddDate(0, -i, 0)
 
 		monthStart := time.Date(targetMonth.Year(), targetMonth.Month(), 1, 0, 0, 0, 0, targetMonth.Location())
@@ -619,8 +654,8 @@ func athleteVolumeHandler(dbStore store.Store) func(http.ResponseWriter, *http.R
 		startDate := r.URL.Query().Get("startDate")
 		sportParams := r.URL.Query()["sport"]
 
-		if provider == "" || frequency == "" || startDate == "" || len(sportParams) == 0 {
-			http.Error(w, "Missing required query parameters: provider, frequency, startDate, sport", http.StatusBadRequest)
+		if frequency == "" || startDate == "" || len(sportParams) == 0 {
+			http.Error(w, "Missing required query parameters: frequency, startDate, sport", http.StatusBadRequest)
 			return
 		}
 
@@ -740,10 +775,6 @@ func athleteRunningYTDVolumeHandler(dbStore store.Store) func(http.ResponseWrite
 		}
 
 		provider := r.URL.Query().Get("provider")
-		if provider == "" {
-			http.Error(w, "Missing required query parameter: provider", http.StatusBadRequest)
-			return
-		}
 
 		volume, err := dbStore.GetAthleteYTDVolume(ctx, vo2.GetAthleteYTDVolumeParams{
 			AthleteID:    athlete.ID,

@@ -7,7 +7,8 @@ import (
 )
 
 const (
-	fourYearsInMonths = 48
+	fourYearsInMonths   = 48
+	scheduledSyncMonths = 2
 )
 
 func OpenURLInBrowser(url string) error {

@@ -45,6 +45,7 @@ type Store interface {
 	UpsertActivityEndurance(ctx context.Context, arg *activity.EnduranceActivity) (*activity.EnduranceActivity, error)
 	UploadRawActivityDetails(ctx context.Context, provider stride.Provider, activityRaw *activity.ProviderActivityRawData, ts stride.ActivityTimeseriesConvertible) error
 	UploadActivityGPX(ctx context.Context, act *activity.EnduranceActivity, strideActivity *stride.Activity, timeseries *stride.ActivityTimeseries) (string, error)
+	UploadActivityFile(ctx context.Context, provider stride.Provider, activityRawID uuid.UUID, filename string, data []byte) (string, error)
 	StoreActivityEndurance(ctx context.Context, provider stride.Provider, activityRaw *activity.ProviderActivityRawData, rawAct stride.ActivityConvertible, ts stride.ActivityTimeseriesConvertible) (*activity.EnduranceActivity, error)
 	UpsertActivityThresholdAnalysis(ctx context.Context, arg *activity.ThresholdAnalysis) (*activity.ThresholdAnalysis, error)
 	UpsertTagsAndLinkActivity(ctx context.Context, a *activity.EnduranceActivity, tags []*activity.ActivityTag) error
@@ -170,6 +171,18 @@ func (s *store) UploadActivityGPX(ctx context.Context, act *activity.EnduranceAc
 	objectKey := fmt.Sprintf("activity_details/%s/gpx/%s.gpx", strideActivity.Provider, act.ID)
 
 	res, err := s.obj.UploadObject(ctx, objectKey, gpxData, nil)
+	if err != nil {
+		return "", err
+	}
+
+	return res.Location, nil
+}
+
+// UploadActivityFile uploads an original provider activity file (e.g. FIT or GPX) to the object storage.
+func (s *store) UploadActivityFile(ctx context.Context, provider stride.Provider, activityRawID uuid.UUID, filename string, data []byte) (string, error) {
+	objectKey := fmt.Sprintf("activity_details/%s/files/%s/%s", provider, activityRawID, filename)
+
+	res, err := s.obj.UploadObject(ctx, objectKey, data, nil)
 	if err != nil {
 		return "", err
 	}
@@ -326,7 +339,10 @@ func (s *store) enrichActivityEndurance(ctx context.Context, act *activity.Endur
 	if err != nil {
 		return err
 	}
-	act.GpxFileURI = gpxFileURI
+
+	if act.GpxFileURI == "" {
+		act.GpxFileURI = gpxFileURI
+	}
 
 	hrMetrics, err := timeseries.HRMetrics()
 	if err != nil {
@@ -405,7 +421,53 @@ func (s *store) GetActivityEndurance(ctx context.Context, id uuid.UUID) (*activi
 		return nil, err
 	}
 
-	return activity.NewEnduranceActivity(res), nil
+	act := activity.NewEnduranceActivity(res)
+
+	if err := s.attachActivityProviders(ctx, []*activity.EnduranceActivity{act}); err != nil {
+		return nil, err
+	}
+
+	return act, nil
+}
+
+func (s *store) attachActivityProviders(ctx context.Context, activities []*activity.EnduranceActivity) error {
+	if len(activities) == 0 {
+		return nil
+	}
+
+	providers, err := provider.GetMap(ctx, s.db)
+	if err != nil {
+		return err
+	}
+
+	ids := make([]uuid.UUID, len(activities))
+	for i, act := range activities {
+		ids[i] = act.ID
+	}
+
+	rows, err := s.q.ListActivityEnduranceProviders(ctx, ids)
+	if err != nil {
+		return err
+	}
+
+	providersByActivity := make(map[uuid.UUID][]*provider.Data, len(rows))
+	for _, row := range rows {
+		providersByActivity[row.ActivityEnduranceID] = append(providersByActivity[row.ActivityEnduranceID], &provider.Data{
+			ID:   int(row.ID),
+			Name: row.Name,
+			Slug: row.Slug,
+		})
+	}
+
+	for _, act := range activities {
+		if prov, ok := providers[act.ProviderID]; ok {
+			act.Provider = &provider.Data{ID: prov.ID, Name: prov.Name, Slug: prov.Slug}
+		}
+
+		act.Providers = providersByActivity[act.ID]
+	}
+
+	return nil
 }
 
 func (s *store) GetActivityTimeseries(ctx context.Context, act *activity.EnduranceActivity) (*stride.ActivityTimeseries, error) {
@@ -474,6 +536,10 @@ func (s *store) ListAthleteActivitiesEndurance(ctx context.Context, providerID i
 		activities[i] = activity.NewEnduranceActivity(r)
 	}
 
+	if err := s.attachActivityProviders(ctx, activities); err != nil {
+		return nil, err
+	}
+
 	return activities, nil
 }
 
@@ -486,6 +552,10 @@ func (s *store) ListAthleteActivitiesEnduranceByIDs(ctx context.Context, ids []u
 	activities := make([]*activity.EnduranceActivity, len(res))
 	for i, r := range res {
 		activities[i] = activity.NewEnduranceActivity(r)
+	}
+
+	if err := s.attachActivityProviders(ctx, activities); err != nil {
+		return nil, err
 	}
 
 	return activities, nil
@@ -505,6 +575,10 @@ func (s *store) ListActivitiesEnduranceByTag(ctx context.Context, providerID int
 	activities := make([]*activity.EnduranceActivity, len(res))
 	for i, r := range res {
 		activities[i] = activity.NewEnduranceActivity(r)
+	}
+
+	if err := s.attachActivityProviders(ctx, activities); err != nil {
+		return nil, err
 	}
 
 	return activities, nil

@@ -81,6 +81,16 @@ func (l *LambdaHandler) HandleRequest(ctx context.Context, request events.APIGat
 	return response, nil
 }
 
+func (l *LambdaHandler) HandleScheduledEvent(ctx context.Context) error {
+	l.init()
+	if l.initErr != nil {
+		slog.Error("failed to initialize lambda handler: " + l.initErr.Error())
+		return l.initErr
+	}
+
+	return l.handler.ProcessScheduledSync(ctx)
+}
+
 func (l *LambdaHandler) HandleSQSRequest(ctx context.Context, sqsEvent events.SQSEvent) error {
 	l.init()
 	if l.initErr != nil {

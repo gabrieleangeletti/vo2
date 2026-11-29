@@ -7,7 +7,7 @@ resource "aws_lambda_function" "vo2_lambda" {
   handler       = "main"
   runtime       = "provided.al2023"
   architectures = ["arm64"]
-  timeout       = 30
+  timeout       = 300
 
   source_code_hash = filebase64sha256("../bin/lambda.zip")
 
@@ -83,6 +83,27 @@ resource "aws_lambda_event_source_mapping" "post_processing_queue_trigger" {
   event_source_arn = aws_sqs_queue.post_processing_queue.arn
   function_name    = aws_lambda_function.vo2_lambda.function_name
   batch_size       = 3
+}
+
+# Periodic Garmin activity sync
+resource "aws_cloudwatch_event_rule" "garmin_sync" {
+  name                = "vo2-garmin-sync"
+  description         = "Periodic Garmin activity sync"
+  schedule_expression = "rate(6 hours)"
+}
+
+resource "aws_cloudwatch_event_target" "garmin_sync" {
+  rule      = aws_cloudwatch_event_rule.garmin_sync.name
+  target_id = "vo2-lambda"
+  arn       = aws_lambda_function.vo2_lambda.arn
+}
+
+resource "aws_lambda_permission" "garmin_sync" {
+  statement_id  = "AllowExecutionFromEventBridgeGarminSync"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.vo2_lambda.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.garmin_sync.arn
 }
 
 # S3 bucket for storing raw activity data

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabrieleangeletti/stride"
-	"github.com/gabrieleangeletti/stride/strava"
 	"github.com/gabrieleangeletti/vo2/activity"
 	"github.com/gabrieleangeletti/vo2/internal"
 	"github.com/gabrieleangeletti/vo2/provider"
@@ -26,6 +26,7 @@ func newActivityCmd(cfg config) *cobra.Command {
 
 	cmd.AddCommand(normalizeActivityCmd(cfg))
 	cmd.AddCommand(analyzeActivityThresholdsCmd(cfg))
+	cmd.AddCommand(reconcileActivitiesCmd(cfg))
 	cmd.AddCommand(llmSummarizeCmd(cfg))
 
 	return cmd
@@ -69,52 +70,9 @@ func normalizeActivityCmd(cfg config) *cobra.Command {
 					log.Fatalf("provider %d not found", raw.ProviderID)
 				}
 
-				var stravaActivity strava.ActivityDetailed
-				err = json.Unmarshal(raw.Data, &stravaActivity)
+				_, err = internal.NormalizeActivity(ctx, cfg.DB, cfg.store, &prov, raw)
 				if err != nil {
 					log.Fatal(err)
-				}
-
-				var streams *strava.ActivityStream = &strava.ActivityStream{}
-
-				if !raw.DetailedActivityURI.Valid {
-					driver := internal.NewStravaDriver()
-
-					credentials, err := internal.EnsureValidCredentials(ctx, cfg.DB, driver, &prov, athleteID)
-					if err != nil {
-						log.Fatal(err)
-					}
-
-					client := driver.NewClient(credentials.AccessToken)
-
-					streams, err = client.GetActivityStreams(stravaActivity.ID)
-					if err != nil {
-						log.Fatal(err)
-					}
-
-					if streams != nil {
-						err = cfg.store.UploadRawActivityDetails(ctx, stride.ProviderStrava, raw, streams)
-						if err != nil {
-							log.Fatal(err)
-						}
-					}
-				} else {
-					err = cfg.store.GetActivityRawTimeseries(ctx, raw, streams)
-					if err != nil {
-						log.Fatal(err)
-					}
-				}
-
-				act, err := cfg.store.StoreActivityEndurance(ctx, stride.Provider(prov.Slug), raw, stravaActivity, streams)
-				if err != nil {
-					log.Fatal(err)
-				}
-
-				if act != nil && len(act.Tags) > 0 {
-					err = cfg.store.UpsertTagsAndLinkActivity(ctx, act, act.Tags)
-					if err != nil {
-						log.Fatal(err)
-					}
 				}
 			}
 
@@ -126,18 +84,45 @@ func normalizeActivityCmd(cfg config) *cobra.Command {
 	}
 }
 
-func analyzeActivityThresholdsCmd(cfg config) *cobra.Command {
+func reconcileActivitiesCmd(cfg config) *cobra.Command {
 	return &cobra.Command{
-		Use:   "analyze-thresholds",
-		Short: "Analyze activity thresholds",
-		Long:  `Analyze activity thresholds`,
+		Use:   "reconcile <athleteID>",
+		Short: "Merge duplicate activities and re-elect primary providers",
+		Long:  `Merge duplicate activities and re-elect primary providers`,
+		Args:  cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			providerID, err := strconv.Atoi(args[0])
+			athleteID := uuid.MustParse(args[0])
+
+			result, err := internal.ReconcileAthleteActivities(cmd.Context(), cfg.DB, cfg.store, athleteID)
 			if err != nil {
 				log.Fatal(err)
 			}
 
-			athleteID := uuid.MustParse(args[1])
+			fmt.Printf("Merged %d duplicate(s), promoted %d activity source(s)\n", result.Merged, result.Promoted)
+		},
+	}
+}
+
+func analyzeActivityThresholdsCmd(cfg config) *cobra.Command {
+	var providerSlug string
+
+	cmd := &cobra.Command{
+		Use:   "analyze-thresholds <athleteID>",
+		Short: "Analyze activity thresholds",
+		Long:  `Analyze activity thresholds`,
+		Args:  cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			athleteID := uuid.MustParse(args[0])
+
+			providerID := 0
+			if providerSlug != "" {
+				prov, err := provider.GetBySlug(cfg.DB, providerSlug)
+				if err != nil {
+					log.Fatal(err)
+				}
+
+				providerID = prov.ID
+			}
 
 			ctx := cmd.Context()
 
@@ -209,4 +194,8 @@ func analyzeActivityThresholdsCmd(cfg config) *cobra.Command {
 			}
 		},
 	}
+
+	cmd.Flags().StringVar(&providerSlug, "provider", "", "Provider slug")
+
+	return cmd
 }

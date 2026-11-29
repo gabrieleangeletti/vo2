@@ -716,6 +716,103 @@ func (q *Queries) ListActivitiesEnduranceByTag(ctx context.Context, arg ListActi
 	return items, nil
 }
 
+const listActivityEnduranceProviders = `-- name: ListActivityEnduranceProviders :many
+SELECT
+	r.activity_endurance_id::uuid AS activity_endurance_id,
+	p.id,
+	p."name",
+	p.slug
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = ANY($1::uuid[])
+ORDER BY p.priority DESC, p.id
+`
+
+type ListActivityEnduranceProvidersRow struct {
+	ActivityEnduranceID uuid.UUID
+	ID                  int32
+	Name                string
+	Slug                string
+}
+
+func (q *Queries) ListActivityEnduranceProviders(ctx context.Context, activityEnduranceIds []uuid.UUID) ([]ListActivityEnduranceProvidersRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActivityEnduranceProviders, pq.Array(activityEnduranceIds))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActivityEnduranceProvidersRow
+	for rows.Next() {
+		var i ListActivityEnduranceProvidersRow
+		if err := rows.Scan(
+			&i.ActivityEnduranceID,
+			&i.ID,
+			&i.Name,
+			&i.Slug,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActivityEnduranceSources = `-- name: ListActivityEnduranceSources :many
+SELECT
+	r.id,
+	r.activity_endurance_id::uuid AS activity_endurance_id,
+	r.provider_id,
+	r.is_primary,
+	p.priority
+FROM vo2.provider_activity_raw_data r
+JOIN vo2.providers p ON p.id = r.provider_id
+WHERE r.activity_endurance_id = ANY($1::uuid[])
+ORDER BY p.priority DESC, r.created_at ASC, r.id
+`
+
+type ListActivityEnduranceSourcesRow struct {
+	ID                  uuid.UUID
+	ActivityEnduranceID uuid.UUID
+	ProviderID          int32
+	IsPrimary           bool
+	Priority            int32
+}
+
+func (q *Queries) ListActivityEnduranceSources(ctx context.Context, activityEnduranceIds []uuid.UUID) ([]ListActivityEnduranceSourcesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActivityEnduranceSources, pq.Array(activityEnduranceIds))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActivityEnduranceSourcesRow
+	for rows.Next() {
+		var i ListActivityEnduranceSourcesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ActivityEnduranceID,
+			&i.ProviderID,
+			&i.IsPrimary,
+			&i.Priority,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAthleteActivitiesEndurance = `-- name: ListAthleteActivitiesEndurance :many
 SELECT
 	a.id, a.athlete_id, a.name, a.description, a.sport, a.start_time, a.end_time, a.iana_timezone, a.utc_offset, a.elapsed_time, a.moving_time, a.distance, a.elev_gain, a.elev_loss, a.avg_speed, a.avg_hr, a.max_hr, a.summary_polyline, a.summary_route, a.gpx_file_uri, a.fit_file_uri, a.created_at, a.updated_at, a.deleted_at, a.hr_zone_distribution, a.route_id, a.primary_provider_id, a.is_manual
