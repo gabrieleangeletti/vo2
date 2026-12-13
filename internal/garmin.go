@@ -68,6 +68,7 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 	}
 
 	processed := 0
+	updated := 0
 	failed := 0
 
 	for _, summary := range summaries {
@@ -96,11 +97,35 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 		}
 
 		providerActivityID := strconv.FormatInt(summary.ActivityID, 10)
-		if existing, ok := existingActivitiesMap[providerActivityID]; ok && existing.ActivityEnduranceID.Valid {
+		existing := existingActivitiesMap[providerActivityID]
+
+		detailedActivity, err := client.GetActivity(ctx, summary.ActivityID)
+		if err != nil {
+			if errors.Is(err, stride.ErrRateLimitExceeded) {
+				return err
+			}
+
+			failed++
+			slog.Error("Failed to get Garmin activity", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+
 			continue
 		}
 
-		if err := h.storeGarminActivity(ctx, client, prov, task.AthleteID, summary); err != nil {
+		isUpdate := existing != nil && existing.ActivityEnduranceID.Valid
+		if isUpdate {
+			changed, err := garminActivityChanged(existing, detailedActivity)
+			if err != nil {
+				slog.Warn("Failed to compare Garmin activity", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+				changed = true
+			}
+
+			if !changed {
+				continue
+			}
+		}
+
+		act, err := h.storeGarminActivity(ctx, client, prov, task.AthleteID, summary, existing, detailedActivity)
+		if err != nil {
 			if errors.Is(err, stride.ErrRateLimitExceeded) {
 				return err
 			}
@@ -111,6 +136,27 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 			continue
 		}
 
+		if act != nil {
+			if err := h.store.UpsertTagsAndLinkActivity(ctx, act, act.Tags); err != nil {
+				failed++
+				slog.Error("Failed to upsert Garmin activity tags", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+
+				continue
+			}
+
+			if isUpdate && act.ProviderID == prov.ID {
+				if err := RecomputeActivityThresholdAnalysis(ctx, h.store, task.AthleteID, act); err != nil {
+					failed++
+					slog.Error("Failed to recompute Garmin activity threshold analysis", "athleteId", task.AthleteID, "activityId", summary.ActivityID, "error", err)
+
+					continue
+				}
+			}
+		}
+
+		if isUpdate {
+			updated++
+		}
 		processed++
 	}
 
@@ -118,20 +164,15 @@ func (h *Handler) processGarminHistoricalDataTask(ctx context.Context, task Hist
 		_ = bar.Finish()
 	}
 
-	slog.Info("Successfully processed Garmin historical activities", "athleteId", task.AthleteID, "processedCount", processed, "failedCount", failed)
+	slog.Info("Successfully processed Garmin historical activities", "athleteId", task.AthleteID, "processedCount", processed, "updatedCount", updated, "failedCount", failed)
 
 	return nil
 }
 
-func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client, prov *provider.Provider, athleteID uuid.UUID, summary garmin.ActivitySummary) error {
-	detailedActivity, err := client.GetActivity(ctx, summary.ActivityID)
-	if err != nil {
-		return fmt.Errorf("failed to get Garmin activity %d: %w", summary.ActivityID, err)
-	}
-
+func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client, prov *provider.Provider, athleteID uuid.UUID, summary garmin.ActivitySummary, existing *activity.ProviderActivityRawData, detailedActivity *garmin.ActivityDetail) (*activity.EnduranceActivity, error) {
 	data, err := json.Marshal(detailedActivity)
 	if err != nil {
-		return fmt.Errorf("failed to marshal Garmin activity: %w", err)
+		return nil, fmt.Errorf("failed to marshal Garmin activity: %w", err)
 	}
 
 	activityRaw := activity.ProviderActivityRawData{
@@ -143,13 +184,21 @@ func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client
 		Data:               data,
 	}
 
+	if existing != nil {
+		activityRaw.IanaTimezone = existing.IanaTimezone
+		activityRaw.ActivityEnduranceID = existing.ActivityEnduranceID
+		activityRaw.IsPrimary = existing.IsPrimary
+	}
+
 	if offset, ok := garminUTCOffset(summary); ok {
 		activityRaw.UTCOffset = sql.NullInt32{Int32: offset, Valid: true}
+	} else if existing != nil {
+		activityRaw.UTCOffset = existing.UTCOffset
 	}
 
 	activityRawID, err := h.store.SaveProviderActivityRawData(ctx, &activityRaw)
 	if err != nil {
-		return fmt.Errorf("failed to save Garmin activity: %w", err)
+		return nil, fmt.Errorf("failed to save Garmin activity: %w", err)
 	}
 	activityRaw.ID = activityRawID
 
@@ -158,19 +207,19 @@ func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client
 	filename, fileData, err := client.GetActivityFile(ctx, summary.ActivityID)
 	if err != nil {
 		if errors.Is(err, stride.ErrRateLimitExceeded) {
-			return err
+			return nil, err
 		}
 
 		var httpErr *garmin.HTTPError
 		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
-			return fmt.Errorf("failed to download Garmin activity file: %w", err)
+			return nil, fmt.Errorf("failed to download Garmin activity file: %w", err)
 		}
 
 		slog.Warn("Garmin activity has no downloadable file", "activityId", summary.ActivityID)
 	} else {
 		uri, err := h.store.UploadActivityFile(ctx, stride.ProviderGarmin, activityRawID, filepath.Base(filename), fileData)
 		if err != nil {
-			return fmt.Errorf("failed to upload Garmin activity file: %w", err)
+			return nil, fmt.Errorf("failed to upload Garmin activity file: %w", err)
 		}
 
 		ext := strings.ToLower(filepath.Ext(filename))
@@ -187,7 +236,7 @@ func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client
 		if ext == ".fit" || ext == ".gpx" {
 			parsed, err := parseGarminActivityTimeseries(filename, fileData)
 			if err != nil {
-				return err
+				return nil, err
 			}
 
 			timeseries.ActivityTimeseries = *parsed
@@ -196,22 +245,55 @@ func (h *Handler) storeGarminActivity(ctx context.Context, client *garmin.Client
 
 	err = h.store.UploadRawActivityDetails(ctx, stride.ProviderGarmin, &activityRaw, timeseries)
 	if err != nil {
-		return fmt.Errorf("failed to upload raw activity details: %w", err)
+		return nil, fmt.Errorf("failed to upload raw activity details: %w", err)
 	}
 
 	act, err := h.store.StoreActivityEndurance(ctx, stride.ProviderGarmin, &activityRaw, detailedActivity, timeseries)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if act != nil && len(act.Tags) > 0 {
-		err = h.store.UpsertTagsAndLinkActivity(ctx, act, act.Tags)
-		if err != nil {
-			return err
-		}
+	return act, nil
+}
+
+func garminActivityChanged(existing *activity.ProviderActivityRawData, detailedActivity *garmin.ActivityDetail) (bool, error) {
+	var stored garmin.ActivityDetail
+	if err := json.Unmarshal(existing.Data, &stored); err != nil {
+		return true, fmt.Errorf("failed to unmarshal stored Garmin activity: %w", err)
 	}
 
-	return nil
+	storedLastUpdate, storedHasLastUpdate, err := stored.LastUpdateDate()
+	if err != nil {
+		return true, fmt.Errorf("failed to get stored Garmin activity last update date: %w", err)
+	}
+
+	currentLastUpdate, currentHasLastUpdate, err := detailedActivity.LastUpdateDate()
+	if err != nil {
+		return true, fmt.Errorf("failed to get Garmin activity last update date: %w", err)
+	}
+
+	if currentHasLastUpdate && (!storedHasLastUpdate || !currentLastUpdate.Equal(storedLastUpdate)) {
+		return true, nil
+	}
+
+	return garminActivityDetailsDiffer(stored, *detailedActivity), nil
+}
+
+func garminActivityDetailsDiffer(stored, current garmin.ActivityDetail) bool {
+	return stored.ActivityName != current.ActivityName ||
+		stored.Description != current.Description ||
+		stored.LocationName != current.LocationName ||
+		stored.ActivityType.TypeKey != current.ActivityType.TypeKey ||
+		!stored.Summary.StartTimeGMT.Time().Equal(current.Summary.StartTimeGMT.Time()) ||
+		stored.Summary.Duration != current.Summary.Duration ||
+		stored.Summary.MovingDuration != current.Summary.MovingDuration ||
+		stored.Summary.ElapsedDuration != current.Summary.ElapsedDuration ||
+		stored.Summary.Distance != current.Summary.Distance ||
+		stored.Summary.ElevationGain != current.Summary.ElevationGain ||
+		stored.Summary.ElevationLoss != current.Summary.ElevationLoss ||
+		stored.Summary.AverageSpeed != current.Summary.AverageSpeed ||
+		stored.Summary.AverageHR != current.Summary.AverageHR ||
+		stored.Summary.MaxHR != current.Summary.MaxHR
 }
 
 func parseGarminActivityTimeseries(filename string, data []byte) (*stride.ActivityTimeseries, error) {

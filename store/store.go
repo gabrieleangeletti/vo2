@@ -48,6 +48,7 @@ type Store interface {
 	UploadActivityFile(ctx context.Context, provider stride.Provider, activityRawID uuid.UUID, filename string, data []byte) (string, error)
 	StoreActivityEndurance(ctx context.Context, provider stride.Provider, activityRaw *activity.ProviderActivityRawData, rawAct stride.ActivityConvertible, ts stride.ActivityTimeseriesConvertible) (*activity.EnduranceActivity, error)
 	UpsertActivityThresholdAnalysis(ctx context.Context, arg *activity.ThresholdAnalysis) (*activity.ThresholdAnalysis, error)
+	DeleteActivityThresholdAnalysis(ctx context.Context, activityID uuid.UUID) error
 	UpsertTagsAndLinkActivity(ctx context.Context, a *activity.EnduranceActivity, tags []*activity.ActivityTag) error
 	SaveProviderActivityRawData(ctx context.Context, arg *activity.ProviderActivityRawData) (uuid.UUID, error)
 }
@@ -122,6 +123,11 @@ func (s *store) UpsertActivityThresholdAnalysis(ctx context.Context, arg *activi
 	}
 
 	return activity.NewActivityThresholdAnalysis(res), nil
+}
+
+func (s *store) DeleteActivityThresholdAnalysis(ctx context.Context, activityID uuid.UUID) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM vo2.activities_threshold_analysis WHERE activity_endurance_id = $1", activityID)
+	return err
 }
 
 // UpsertActivityEndurance inserts or updates an endurance activity.
@@ -601,7 +607,8 @@ func (s *store) GetActivityTags(ctx context.Context, activityID uuid.UUID) ([]*a
 
 func (s *store) UpsertTagsAndLinkActivity(ctx context.Context, a *activity.EnduranceActivity, tags []*activity.ActivityTag) error {
 	if len(tags) == 0 {
-		return nil
+		_, err := s.db.ExecContext(ctx, "DELETE FROM vo2.activities_endurance_tags WHERE activity_id = $1", a.ID)
+		return err
 	}
 
 	var names []string
@@ -619,6 +626,11 @@ func (s *store) UpsertTagsAndLinkActivity(ctx context.Context, a *activity.Endur
 		ON CONFLICT (name)
 		DO UPDATE SET description = COALESCE(EXCLUDED.description, activity_tags.description)
 		RETURNING id, name
+	),
+	removed_tags AS (
+		DELETE FROM vo2.activities_endurance_tags
+		WHERE activity_id = $3
+			AND tag_id NOT IN (SELECT id FROM upserted_tags)
 	)
 	INSERT INTO vo2.activities_endurance_tags (activity_id, tag_id)
 	SELECT $3, ut.id
