@@ -25,6 +25,7 @@ type Reader interface {
 	GetProviderActivityRaw(ctx context.Context, id uuid.UUID) (*activity.ProviderActivityRawData, error)
 	GetActivityEndurance(ctx context.Context, id uuid.UUID) (*activity.EnduranceActivity, error)
 	GetActivityTimeseries(ctx context.Context, act *activity.EnduranceActivity) (*stride.ActivityTimeseries, error)
+	GetActivityWorkoutTimeseries(ctx context.Context, act *activity.EnduranceActivity) (*stride.ActivityTimeseries, error)
 	GetActivityGPXFromMemory(ctx context.Context, act *activity.EnduranceActivity) (*stride.Activity, *stride.ActivityTimeseries, error)
 	GetActivityRawTimeseries(ctx context.Context, activityRaw *activity.ProviderActivityRawData, ts stride.ActivityTimeseriesConvertible) error
 	ListAthleteActivitiesEndurance(ctx context.Context, providerID int, athleteID uuid.UUID) ([]*activity.EnduranceActivity, error)
@@ -492,6 +493,30 @@ func (s *store) GetActivityTimeseries(ctx context.Context, act *activity.Enduran
 	}
 
 	return ts, nil
+}
+
+func (s *store) GetActivityWorkoutTimeseries(ctx context.Context, act *activity.EnduranceActivity) (*stride.ActivityTimeseries, error) {
+	if act.FitFileURI != "" {
+		data, err := s.obj.DownloadObject(ctx, act.FitFileURI)
+		if err != nil {
+			return nil, err
+		}
+		return stride.FITFileToActivityTimeseries(data)
+	}
+
+	if act.GpxFileURI != "" {
+		data, err := s.obj.DownloadObject(ctx, act.GpxFileURI)
+		if err != nil {
+			return nil, err
+		}
+		_, ts, err := stride.ParseGPXFileFromMemory(data)
+		if err != nil {
+			return nil, err
+		}
+		return ts, nil
+	}
+
+	return nil, activity.ErrNoGPXFile
 }
 
 func (s *store) GetActivityGPXFromMemory(ctx context.Context, act *activity.EnduranceActivity) (*stride.Activity, *stride.ActivityTimeseries, error) {

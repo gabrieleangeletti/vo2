@@ -17,7 +17,7 @@ import (
 	"github.com/gabrieleangeletti/vo2/provider"
 )
 
-func newActivityCmd(cfg config) *cobra.Command {
+func newActivityCmd(cfg *config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "activity",
 		Short: "Activity cli",
@@ -32,7 +32,7 @@ func newActivityCmd(cfg config) *cobra.Command {
 	return cmd
 }
 
-func normalizeActivityCmd(cfg config) *cobra.Command {
+func normalizeActivityCmd(cfg *config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "normalize",
 		Short: "Normalize activity data",
@@ -84,7 +84,7 @@ func normalizeActivityCmd(cfg config) *cobra.Command {
 	}
 }
 
-func reconcileActivitiesCmd(cfg config) *cobra.Command {
+func reconcileActivitiesCmd(cfg *config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "reconcile <athleteID>",
 		Short: "Merge duplicate activities and re-elect primary providers",
@@ -103,7 +103,7 @@ func reconcileActivitiesCmd(cfg config) *cobra.Command {
 	}
 }
 
-func analyzeActivityThresholdsCmd(cfg config) *cobra.Command {
+func analyzeActivityThresholdsCmd(cfg *config) *cobra.Command {
 	var providerSlug string
 
 	cmd := &cobra.Command{

@@ -18,11 +18,38 @@ type config struct {
 	store store.Store
 }
 
-func newRootCmd(cfg config) *cobra.Command {
+func (c *config) ensureStore() error {
+	if c.store != nil {
+		return nil
+	}
+
+	db, err := database.NewDB(internal.DefaultDBConfig())
+	if err != nil {
+		return err
+	}
+
+	s, err := store.NewStore(db)
+	if err != nil {
+		return err
+	}
+
+	c.DB = db
+	c.store = s
+
+	return nil
+}
+
+func newRootCmd(cfg *config) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:   "vo2",
 		Short: "vo2 CLI",
 		Long:  "vo2 CLI",
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Annotations["skipDBInit"] == "true" {
+				return nil
+			}
+			return cfg.ensureStore()
+		},
 	}
 
 	rootCmd.AddCommand(newProviderCmd(cfg))
@@ -35,23 +62,10 @@ func newRootCmd(cfg config) *cobra.Command {
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
-	db, err := database.NewDB(internal.DefaultDBConfig())
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	s, err := store.NewStore(db)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	cfg := config{
-		DB:    db,
-		store: s,
-	}
+	cfg := &config{}
 
 	rootCmd := newRootCmd(cfg)
-	err = rootCmd.Execute()
+	err := rootCmd.Execute()
 	if err != nil {
 		log.Fatal(err)
 	}

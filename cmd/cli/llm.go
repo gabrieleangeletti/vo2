@@ -15,7 +15,7 @@ import (
 	"github.com/gabrieleangeletti/vo2/activity"
 )
 
-func llmSummarizeCmd(cfg config) *cobra.Command {
+func llmSummarizeCmd(cfg *config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "llm-summarize",
 		Short: "Generate LLM summaries for activities",

@@ -13,7 +13,7 @@ import (
 	"github.com/gabrieleangeletti/vo2/provider"
 )
 
-func newGarminCmd(cfg config) *cobra.Command {
+func newGarminCmd(cfg *config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "garmin",
 		Short: "Garmin cli",
@@ -26,7 +26,7 @@ func newGarminCmd(cfg config) *cobra.Command {
 	return cmd
 }
 
-func garminLinkCmd(cfg config) *cobra.Command {
+func garminLinkCmd(cfg *config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "link <athleteID>",
 		Short: "Link the Garmin account to an athlete",
@@ -65,7 +65,7 @@ func garminLinkCmd(cfg config) *cobra.Command {
 	}
 }
 
-func garminSyncCmd(cfg config) *cobra.Command {
+func garminSyncCmd(cfg *config) *cobra.Command {
 	var athleteID string
 	var startDate string
 	var endDate string

@@ -20,7 +20,7 @@ import (
 	"github.com/gabrieleangeletti/vo2/activity"
 )
 
-func newAnalysisCmd(cfg config) *cobra.Command {
+func newAnalysisCmd(cfg *config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "analysis",
 		Short: "Analysis cli",
@@ -29,6 +29,7 @@ func newAnalysisCmd(cfg config) *cobra.Command {
 
 	cmd.AddCommand(analyzeAerobicThresholdTestCmd(cfg))
 	cmd.AddCommand(evalThresholdAnalysisCmd(cfg))
+	cmd.AddCommand(trailSegmentsCmd(cfg))
 
 	return cmd
 }
@@ -41,7 +42,7 @@ type thresholdAnalysis struct {
 	Expected int       `json:"expected"`
 }
 
-func evalThresholdAnalysisCmd(cfg config) *cobra.Command {
+func evalThresholdAnalysisCmd(cfg *config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "eval-threshold-analysis",
 		Short: "Evaluate activity thresholds",
@@ -180,7 +181,7 @@ func evalThresholdAnalysisCmd(cfg config) *cobra.Command {
 	}
 }
 
-func analyzeAerobicThresholdTestCmd(cfg config) *cobra.Command {
+func analyzeAerobicThresholdTestCmd(cfg *config) *cobra.Command {
 	var paceFlag string
 
 	cmd := &cobra.Command{
