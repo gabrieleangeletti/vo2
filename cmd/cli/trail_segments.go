@@ -27,10 +27,13 @@ func trailSegmentsCmd(cfg *config) *cobra.Command {
 	var format string
 	var tagFlags []string
 	var elevationWindow float64
+	var elevationHysteresis float64
 	var epsilon float64
 	var maxSegmentDist float64
 	var minSegmentDist float64
 	var movingThreshold float64
+	var elevGainFlag int
+	var elevLossFlag int
 
 	cmd := &cobra.Command{
 		Use:         "trail-segments [activityID|file]",
@@ -133,6 +136,33 @@ func trailSegmentsCmd(cfg *config) *cobra.Command {
 				Sport:      sport,
 			}
 
+			if dbActivity != nil {
+				if dbActivity.ElevGain != nil {
+					value := int(*dbActivity.ElevGain)
+					options.TotalElevGainM = &value
+				}
+				if dbActivity.ElevLoss != nil {
+					value := int(*dbActivity.ElevLoss)
+					options.TotalElevLossM = &value
+				}
+			}
+			if cmd.Flags().Changed("elev-gain") {
+				if elevGainFlag >= 0 {
+					value := elevGainFlag
+					options.TotalElevGainM = &value
+				} else {
+					options.TotalElevGainM = nil
+				}
+			}
+			if cmd.Flags().Changed("elev-loss") {
+				if elevLossFlag >= 0 {
+					value := elevLossFlag
+					options.TotalElevLossM = &value
+				} else {
+					options.TotalElevLossM = nil
+				}
+			}
+
 			tagNames := make([]string, 0, len(tags)+len(tagFlags))
 			for _, tag := range tags {
 				tagNames = append(tagNames, tag.Name)
@@ -142,6 +172,7 @@ func trailSegmentsCmd(cfg *config) *cobra.Command {
 
 			segmentationConfig := stride.TrailSegmentationConfig{
 				ElevationWindowM:       elevationWindow,
+				ElevationHysteresisM:   elevationHysteresis,
 				RDLEpsilonM:            epsilon,
 				MaxSegmentDistM:        maxSegmentDist,
 				MinSegmentDistM:        minSegmentDist,
@@ -197,10 +228,13 @@ func trailSegmentsCmd(cfg *config) *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", "combined", "Output format: combined, csv, json")
 	cmd.Flags().StringArrayVar(&tagFlags, "tag", nil, "Metadata tag key=value (repeatable)")
 	cmd.Flags().Float64Var(&elevationWindow, "window", 0, "Elevation smoothing window in meters (default 20)")
+	cmd.Flags().Float64Var(&elevationHysteresis, "hysteresis", 0, "Elevation gain/loss deadband in meters (default 3)")
 	cmd.Flags().Float64Var(&epsilon, "epsilon", 0, "RDP elevation tolerance in meters (default 18)")
 	cmd.Flags().Float64Var(&maxSegmentDist, "max-len", 0, "Maximum segment length in meters (default 600, 750 above 35 km)")
 	cmd.Flags().Float64Var(&minSegmentDist, "min-dist", 0, "Minimum segment length in meters (default 100)")
 	cmd.Flags().Float64Var(&movingThreshold, "moving-threshold", 0, "Moving speed threshold in m/s (default 0.5)")
+	cmd.Flags().IntVar(&elevGainFlag, "elev-gain", -1, "Override authoritative elevation gain in meters (-1 ignores activity summary)")
+	cmd.Flags().IntVar(&elevLossFlag, "elev-loss", -1, "Override authoritative elevation loss in meters (-1 ignores activity summary)")
 
 	return cmd
 }
